@@ -43,6 +43,48 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
+### اگر pip ارور داد (ویندوز) — `ModuleNotFoundError: No module named 'pip._internal...'`
+
+این ارور مربوط به **خراب شدن خودِ pip** است (مثلاً بعد از یک به‌روزرسانی ناقص)؛
+ربطی به پروژه ندارد. معمولاً نسخه‌ای نیمه‌کاره در پوشه کاربری
+(`AppData\Roaming\Python\...\site-packages\pip`) جا مانده است. دو راه‌حل:
+
+**راه A (پیشنهادی — بدون نیاز به دسترسی ادمین): استفاده از محیط مجازی**
+
+```powershell
+cd D:\EasyTraderAutoBuyer\AutoBuy-MofidBroker
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+- محیط مجازی pip سالم و اختصاصی خودش را دارد و pip خراب سیستم را دور می‌زند.
+- در هر ترمینال جدید باید دوباره فعالش کنید: `.\.venv\Scripts\Activate.ps1`
+- اگر PowerShell اجازه اجرای اسکریپت نداد:
+  `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`
+- در ادامه، به‌جای `python main.py` از همان محیط فعال استفاده کنید؛ اگر فراموش
+  کردید فعال‌سازی را: `.\.venv\Scripts\python.exe main.py --symbol فولاد ...`
+
+**راه B (تعمیر pip سیستم):**
+
+```powershell
+# 1) حذف نسخه خراب از پوشه کاربری (فقط همین دو مورد)
+Remove-Item -Recurse -Force "$env:APPDATA\Python\Python312\site-packages\pip"
+Remove-Item -Recurse -Force "$env:APPDATA\Python\Python312\site-packages\pip-*.dist-info"
+
+# 2) بازسازی pip تمیز (اگر ارور دسترسی داد، PowerShell را Run as Administrator کنید)
+python -m ensurepip --upgrade
+python -m pip install --upgrade pip
+
+# 3) حالا نصب پروژه
+python -m pip install -r requirements.txt
+```
+
+> نسخه `Python312` در مسیر بالا را با نسخه خودتان هماهنگ کنید (در پیام خطای شما
+> `Python312` بود). اگر بعد از حذف، `python -m pip --version` باز هم ارور داد،
+> همان راه A را بروید.
+
 سپس فایل `.env` را باز کنید و حداقل این‌ها را پر کنید:
 
 ```env
