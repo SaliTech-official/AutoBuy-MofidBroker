@@ -22,6 +22,7 @@ the UI path (prepare_order + execute_buy) instead of failing the run.
 """
 
 import logging
+import re
 import time
 from datetime import datetime, time as dt_time
 from typing import NamedTuple
@@ -36,6 +37,7 @@ from config import (
 )
 from driver import require_live_browser
 from easy_api import (
+    ApiAuthError,
     EasyApiClient,
     EasyApiError,
     ORDER_WINDOW_CLOSE,
@@ -310,6 +312,55 @@ def classify_submit_response(resp) -> SubmitOutcome:
     return SubmitOutcome(SUBMIT_REJECTED, code, msg)
 
 
+# ── Submit-failure triage (duplicate-order guard) ──────
+# A failed POST /core/api/v2/order comes in two flavours:
+#   * provably undelivered — refused at the door (pre-connection network
+#     errors, WAF/gateway blocks, 4xx): nothing reached the book, so
+#     retrying is free and must stay fast (the pre-open burst depends on it).
+#   * outcome unknown — timeouts, 5xx, resets, anything else. The request
+#     may well have reached the broker even though no usable answer came
+#     back ("server did it, response lost"). Blind retry is how duplicate
+#     orders happen — the caller must check the order list first.
+_NOT_DELIVERED_MARKERS = (
+    "waf/html challenge",
+    "html body (waf challenge)",
+    "err_connection_refused",
+    "err_name_not_resolved",
+    "err_address_unreachable",
+    "err_internet_disconnected",
+    "connection refused",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "no route to host",
+)
+_HTTP_STATUS_RE = re.compile(r"→ HTTP (\d{3})")
+
+
+def submit_failure_proved_undelivered(exc: BaseException) -> bool:
+    """True when `exc` proves the order POST never reached the broker.
+
+    4xx (except 408), gateway/WAF blocks and pre-connection network errors
+    are refusals at the door — retrying cannot duplicate anything. Anything
+    else (timeouts, 5xx, resets, unknown) is AMBIGUOUS and returns False.
+    """
+    seen = 0
+    while exc is not None and seen < 10:
+        if isinstance(exc, ApiAuthError):
+            return True
+        text = str(exc).lower()
+        if any(marker in text for marker in _NOT_DELIVERED_MARKERS):
+            return True
+        m = _HTTP_STATUS_RE.search(str(exc))
+        if m is not None:
+            status = int(m.group(1))
+            if 400 <= status <= 499 and status != 408:
+                return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
 def window_state(now_fn=None) -> str:
     """'early' | 'open' | 'late' | 'unknown' from the broker clock."""
     if now_fn is None:
@@ -358,6 +409,7 @@ def execute_buy_api(
     prepared: dict,
     timeout_fn=time.time,
     now_fn=None,
+    should_stop=None,
 ) -> bool:
     """
     API twin of order.execute_buy: rapid HTTP submits until the order list
@@ -380,6 +432,9 @@ def execute_buy_api(
     `now_fn` is a broker-clock callable (api_flow.ApiClock or similar) used
     to tell "not open yet" from "closed for the day"; None means "unknown"
     and the pre-open path relies on the refusal codes alone.
+
+    `should_stop` (optional) is polled before every submit — a Ctrl+C during
+    the burst stops it immediately instead of firing the remaining orders.
 
     Returns True if the order was accepted (and verified, if enabled).
     """
@@ -409,6 +464,10 @@ def execute_buy_api(
     if VERIFY_ORDER:
         try:
             baseline = client.list_orders()
+            # Stash for main()'s post-crash duplicate guard (order_already_
+            # present): without the baseline a pre-burst row could pass for
+            # this run's order.
+            prepared["_baseline"] = baseline
             logger.info("Baseline order count: %d", len(baseline))
         except Exception as e:
             require_live_browser(e)
@@ -420,6 +479,12 @@ def execute_buy_api(
     iterations = 0
     max_iterations = (max_attempts + max_refusals) * 4   # throttles are free but capped
     while attempts < max_attempts and refusals < max_refusals and iterations < max_iterations:
+        if should_stop and should_stop():
+            logger.warning(
+                "Stop requested during the API buy burst — an order may already "
+                "have reached the broker; check the orders tab manually."
+            )
+            return False
         iterations += 1
         try:
             resp = client.submit_buy(
@@ -431,7 +496,26 @@ def execute_buy_api(
             # hiccup: every further submit would fail the same way.
             require_live_browser(e)
             attempts += 1
-            logger.info("Attempt %d/%d: submit error (%s)", attempts, max_attempts, e)
+            if submit_failure_proved_undelivered(e):
+                logger.info(
+                    "Attempt %d/%d: refused before the book (%s) — retrying.",
+                    attempts, max_attempts, e,
+                )
+                continue
+            # AMBIGUOUS: the POST may have reached the broker even though no
+            # usable answer came back. Never blind-retry that — look at the
+            # order list first, or a re-submit duplicates a delivered order.
+            logger.warning(
+                "Attempt %d/%d: submit outcome unknown (%s) — checking the order "
+                "list before any retry.",
+                attempts, max_attempts, e,
+            )
+            if order_appears(client, prepared, baseline, deadline_s=3.0, timeout_fn=timeout_fn):
+                logger.info(
+                    "✅ Order verified in the list despite the transport failure — it was delivered."
+                )
+                return True
+            logger.info("No order visible after the failed submit — retrying.")
             continue
 
         outcome = classify_submit_response(resp)
@@ -524,6 +608,10 @@ def order_already_present(client: EasyApiClient, prepared: dict) -> bool:
     True if an order matching the prepared one already exists in the order
     list (used after a mid-flight API crash, before any UI fallback, to
     prevent duplicate orders).
+
+    When `prepared['_baseline']` is set (stashed by execute_buy_api), only
+    rows beyond that baseline count — a matching row that predates the burst
+    is NOT this run's order.
     """
     try:
         return bool(
@@ -531,7 +619,7 @@ def order_already_present(client: EasyApiClient, prepared: dict) -> bool:
                 isin=prepared["isin"],
                 quantity=int(prepared["quantity"]),
                 price=int(prepared["price"]),
-                baseline=None,
+                baseline=prepared.get("_baseline"),
             )
         )
     except Exception as e:

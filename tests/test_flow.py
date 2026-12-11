@@ -140,7 +140,9 @@ def stub_main(monkeypatch, calls):
     monkeypatch.setattr(m, "_try_resume_api", lambda page, symbol, logger: None)
     monkeypatch.setattr(m, "_ui_logged_in", lambda page, timeout_ms=3000: True)
     monkeypatch.setattr(
-        m, "execute_buy", lambda page: (calls.append("buy"), True)[1]
+        m,
+        "execute_buy",
+        lambda page, **kw: (calls.append("buy"), True)[1],
     )
     monkeypatch.setattr(m.time, "sleep", lambda s: None)  # skip the 10s grace loop
     monkeypatch.setattr(m, "USERNAME", "u")
@@ -299,7 +301,7 @@ def test_cached_token_resume_skips_login_and_ui(stub_main, calls, monkeypatch):
 
 
 def test_api_only_run_logs_in_before_ui_fallback(stub_main, calls, monkeypatch):
-    def boom(client, prep):
+    def boom(client, prep, **kw):
         raise RuntimeError("API died mid-flight")
 
     monkeypatch.setattr(stub_main, "_try_resume_api", lambda page, symbol, logger: _resumed_prepared())
@@ -455,3 +457,132 @@ def test_parse_time_arg_valid(value, expected):
 def test_parse_time_arg_invalid():
     with pytest.raises(main_mod.argparse.ArgumentTypeError):
         main_mod.parse_time_arg("084458")
+
+
+# ────────────────────────────────────────────────────────
+# Exit codes (BUG-003): a failed run must exit non-zero
+# ────────────────────────────────────────────────────────
+def test_trade_failure_exits_nonzero(stub_main, calls, monkeypatch):
+    monkeypatch.setattr(stub_main, "execute_buy", lambda page, **kw: (calls.append("buy"), False)[1])
+
+    with pytest.raises(SystemExit) as exc:
+        stub_main.main(["--time", "08:44:58", "--symbol", "فولاد"])
+
+    assert exc.value.code == 1
+    assert calls[-1] == "cleanup"          # cleanup still ran
+
+
+def test_unexpected_error_exits_nonzero(stub_main, calls, monkeypatch):
+    def boom(page, symbol=None, **kw):
+        raise RuntimeError("prep exploded")
+
+    monkeypatch.setattr(stub_main, "prepare_order", boom)
+
+    with pytest.raises(SystemExit) as exc:
+        stub_main.main(["--time", "08:44:58", "--symbol", "فولاد"])
+
+    assert exc.value.code == 1
+    assert calls[-1] == "cleanup"
+
+
+def test_success_still_exits_cleanly(stub_main, calls):
+    stub_main.main(["--time", "08:44:58", "--symbol", "فولاد"])   # no SystemExit
+    assert calls[-1] == "cleanup"
+
+
+# ────────────────────────────────────────────────────────
+# Ctrl+C during the buy burst (BUG-005)
+# ────────────────────────────────────────────────────────
+def test_ctrl_c_during_buy_warns_and_exits_zero(stub_main, calls, monkeypatch):
+    def buy(page, **kw):
+        calls.append("buy")
+        stub_main._shutdown_requested = True
+        return False
+
+    monkeypatch.setattr(stub_main, "execute_buy", buy)
+
+    # a user abort returns cleanly (exit 0) — not SystemExit, not a failure code
+    stub_main.main(["--time", "08:44:58", "--symbol", "فولاد"])
+    assert calls[-1] == "cleanup"
+
+
+# ────────────────────────────────────────────────────────
+# broker.login resilience (BUG-004)
+# ────────────────────────────────────────────────────────
+class _FakeLocator:
+    @property
+    def first(self):
+        return self
+
+    def fill(self, value, timeout=None):
+        pass
+
+    def click(self, timeout=None):
+        pass
+
+    def wait_for(self, state=None, timeout=None):
+        pass
+
+
+class _FakeLoginPage:
+    def __init__(self, fail_gotos=0):
+        self.fail_gotos = fail_gotos
+        self.goto_calls = 0
+        self._loc = _FakeLocator()
+
+    def goto(self, url, wait_until=None):
+        self.goto_calls += 1
+        if self.goto_calls <= self.fail_gotos:
+            raise RuntimeError("net::ERR_CONNECTION_RESET")
+
+    def locator(self, sel):
+        return self._loc
+
+
+def test_login_retries_transient_network_errors(monkeypatch):
+    monkeypatch.setattr(broker, "USERNAME", "u")
+    monkeypatch.setattr(broker, "PASSWORD", "p")
+    monkeypatch.setattr(broker, "LOGIN_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(broker.time, "sleep", lambda s: None)
+
+    page = _FakeLoginPage(fail_gotos=2)   # two transient failures, then OK
+    assert broker.login(page) is True
+    assert page.goto_calls == 3
+
+
+def test_login_still_fails_after_max_attempts(monkeypatch):
+    monkeypatch.setattr(broker, "USERNAME", "u")
+    monkeypatch.setattr(broker, "PASSWORD", "p")
+    monkeypatch.setattr(broker, "LOGIN_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(broker.time, "sleep", lambda s: None)
+
+    page = _FakeLoginPage(fail_gotos=99)
+    assert broker.login(page) is False
+    assert page.goto_calls == 2
+
+
+# ────────────────────────────────────────────────────────
+# Config parsing (BUG-008): clear error, not a traceback
+# ────────────────────────────────────────────────────────
+def test_env_int_rejects_garbage_with_a_clear_message(monkeypatch):
+    import config
+
+    monkeypatch.setenv("TEST_QUANTITY", "abc")
+    with pytest.raises(SystemExit) as exc:
+        config._env_int("TEST_QUANTITY", "0")
+    assert "TEST_QUANTITY" in str(exc.value)
+    assert "integer" in str(exc.value)
+
+    monkeypatch.setenv("TEST_QUANTITY", "7")
+    assert config._env_int("TEST_QUANTITY", "0") == 7
+    monkeypatch.delenv("TEST_QUANTITY", raising=False)
+    assert config._env_int("TEST_QUANTITY", "0") == 0
+
+
+def test_env_float_rejects_garbage(monkeypatch):
+    import config
+
+    monkeypatch.setenv("TEST_INTERVAL", "fast")
+    with pytest.raises(SystemExit) as exc:
+        config._env_float("TEST_INTERVAL", "0.5")
+    assert "TEST_INTERVAL" in str(exc.value)

@@ -5,6 +5,7 @@ Playwright port.
 """
 
 import logging
+import re
 import time
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
@@ -20,9 +21,29 @@ from config import (
     PRICE,
     QUANTITY,
 )
-from broker import capture_broker_notification, is_order_accepted, dismiss_announcement
+from broker import (
+    NO_NOTIFICATION,
+    capture_broker_notification,
+    is_order_accepted,
+    dismiss_announcement,
+)
+from driver import require_live_browser
 
 logger = logging.getLogger(__name__)
+
+# Words in a ticket header / orders row. ZWNJ (U+200C) is deliberately NOT a
+# separator: "کالن‌برق" is one compound name and must never match "کالن"
+# (BUG-009).
+_NAME_SPLIT_RE = re.compile(r"[\s\-–—/\\|,:;()\[\]{}]+")
+
+
+def _symbol_matches(text: str, symbol: str) -> bool:
+    """True when `symbol` names `text` exactly or as one of its whole words."""
+    t = (text or "").strip()
+    s = (symbol or "").strip()
+    if not s:
+        return False
+    return t == s or s in _NAME_SPLIT_RE.split(t)
 
 
 def _first_visible(page: Page, selectors, timeout_s: float):
@@ -187,7 +208,7 @@ def prepare_order(
         header = page.locator(locators.ORDER_FORM_HEADER_SYMBOL).first
         header.wait_for(state="visible", timeout=ms)
         opened_for = header.inner_text(timeout=2000).strip()
-        if symbol in opened_for:
+        if _symbol_matches(opened_for, symbol):
             break
         if prep_attempt == 1:
             logger.warning(
@@ -316,13 +337,48 @@ def buy_click_robust(page: Page) -> tuple[bool, str]:
     logger.info("Broker response: %r", broker_message)
     success = is_order_accepted(broker_message)
 
-    if broker_message == "(no notification found)" and not success:
-        logger.warning("No notification captured — will rely on order list verification.")
+    if broker_message == NO_NOTIFICATION and not success:
+        logger.warning("No notification captured — outcome ambiguous; will consult the order list.")
 
     return success, broker_message
 
 
 # ── Verification ────────────────────────────────────────
+def order_row_present(page: Page, symbol: str = "", timeout_s: float = 2.5) -> bool:
+    """
+    True when the orders list shows at least one row for `symbol` within
+    `timeout_s` seconds. Used to resolve an AMBIGUOUS buy click (toast
+    missed): if the order is already in the list, the click WAS accepted and
+    re-clicking would duplicate it. `symbol=""` matches any row.
+
+    Navigates to the orders tab — call it only when the outcome is genuinely
+    unknown. False means "not seen", not "not placed": a row that renders
+    later than `timeout_s` can still appear afterwards.
+    """
+    deadline = time.time() + timeout_s
+    try:
+        tab = page.locator(locators.ORDERS_TAB).first
+        if tab.count() and tab.is_visible():
+            tab.click(timeout=2000)
+    except Exception as e:
+        require_live_browser(e)
+        logger.warning("Could not open the orders tab for the ambiguity check: %s", e)
+        return False
+
+    rows = page.locator(locators.ORDERS_ROW)
+    while time.time() < deadline:
+        try:
+            for i in range(rows.count()):
+                text = rows.nth(i).inner_text(timeout=200).strip()
+                if not symbol or _symbol_matches(text, symbol):
+                    return True
+        except Exception as e:
+            require_live_browser(e)
+            logger.debug("orders row read failed: %s", e)
+        time.sleep(0.2)
+    return False
+
+
 def verify_order_in_list(page: Page) -> bool:
     """Check the orders list for at least one order row. True if confirmed."""
     if not VERIFY_ORDER:
@@ -345,10 +401,15 @@ def verify_order_in_list(page: Page) -> bool:
         return False
 
 
-def execute_buy(page: Page) -> bool:
+def execute_buy(page: Page, symbol: str = "", should_stop=None) -> bool:
     """
     Rapid-click the buy button up to BUY_MAX_ATTEMPTS times.
     Returns True if the order was accepted.
+
+    `symbol` (optional) resolves an AMBIGUOUS click — no toast at all —
+    against the orders list instead of blind-re-clicking: if a matching row
+    is there, the click WAS accepted and another click would duplicate the
+    order. `should_stop` is polled before every click (Ctrl+C).
     """
     logger.info(
         "Starting buy attempts (max=%d, interval=%.2fs)",
@@ -357,6 +418,13 @@ def execute_buy(page: Page) -> bool:
     )
 
     for attempt in range(1, BUY_MAX_ATTEMPTS + 1):
+        if should_stop and should_stop():
+            logger.warning(
+                "Stop requested during the buy clicks — an order may already "
+                "have reached the broker; check the orders tab manually."
+            )
+            return False
+
         success, msg = buy_click_robust(page)
         logger.info("Attempt %d/%d: %s", attempt, BUY_MAX_ATTEMPTS, msg)
 
@@ -367,6 +435,23 @@ def execute_buy(page: Page) -> bool:
             else:
                 logger.warning("⚠️ Order accepted but NOT verified in list — check manually.")
             return True
+
+        if msg == NO_NOTIFICATION:
+            # Ambiguous: the click may have been accepted with the toast
+            # missed. Resolve it against the orders list BEFORE any re-click —
+            # blind retry here is how duplicate orders happen.
+            logger.warning(
+                "No notification captured (attempt %d) — checking the orders "
+                "list before re-clicking.",
+                attempt,
+            )
+            if order_row_present(page, symbol):
+                logger.info(
+                    "✅ Order found in the list after the silent click — "
+                    "treating it as accepted."
+                )
+                return True
+            logger.info("No matching order in the list — the click did not register; retrying.")
 
         if attempt < BUY_MAX_ATTEMPTS:
             time.sleep(BUY_RETRY_INTERVAL)
