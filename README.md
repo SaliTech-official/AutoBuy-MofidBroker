@@ -27,6 +27,8 @@ TIP: Persian documentation is [here](README-FA.md).
 
 ## Installation
 
+Requires **Python 3.10+**.
+
 ```bash
 pip install -r requirements.txt
 ```
@@ -199,7 +201,7 @@ Each instance has its own Chrome profile (no cookie/login conflicts) and tagged 
 1. **Auth** — a cached API token when one is still valid (ADR-005), otherwise an automated Playwright login
 2. **Preparation** — automated: symbol lookup + live quote over HTTP (API mode), else sidebar search → exact symbol → buy ticket → quantity → price per `PRICE_MODE` → read-back verification
 3. **Time wait** — waits for the broker clock ≥ target
-4. **Auto-buy** — clicks buy up to 25 times, 100 ms apart, until the broker accepts
+4. **Auto-buy** — API mode (default): submit burst over HTTP around the open (see `API_BUY_MAX_ATTEMPTS`); UI fallback: clicks buy up to 25 times, 100 ms apart, until the broker accepts. An ambiguous click (no toast) is resolved against the orders list before any re-click — never blind-retried
 5. **Verification** — checks the orders list for the new order
 
 If the target time has already passed during preparation, the bot exits **without buying**.
