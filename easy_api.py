@@ -105,6 +105,18 @@ def buying_power(money: dict) -> int | None:
     return None
 
 
+def _as_int(value) -> int | None:
+    """int() for JSON numbers that may arrive as strings/floats.
+
+    None when unparseable — callers treat 'field absent/unknown' and
+    'field unparseable' the same way (never claim a match on garbage).
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class EasyApiError(RuntimeError):
     """Any API problem the caller should treat as 'fall back to UI'."""
 
@@ -404,10 +416,12 @@ class EasyApiClient:
         if not isin:
             raise EasyApiError("symbolIsin empty.")
         n = now or datetime.now(TEHRAN_TZ)
-        # Captured shape has NO leading zero on the 12-hour part: "10/16/2026, 7:17:58 PM"
+        # Captured shape (JS toLocaleString('en-US')) has NO leading zeros on
+        # month/day/hour — only minutes/seconds are padded:
+        #   "10/16/2026, 7:17:58 PM" and 2026-01-05 → "1/5/2026, 9:03:07 AM".
         h12 = n.hour % 12 or 12
         create_date = (
-            f"{n.month:02d}/{n.day:02d}/{n.year}, {h12}:{n.minute:02d}:{n.second:02d} "
+            f"{n.month}/{n.day}/{n.year}, {h12}:{n.minute:02d}:{n.second:02d} "
             f"{'AM' if n.hour < 12 else 'PM'}"
         )
         total_value = round(price * quantity * (1 + commission))
@@ -503,11 +517,12 @@ class EasyApiClient:
         for o in orders:
             row = o.get("order") or o
             isin_f = row.get("symbolIsin") or row.get("isin") or o.get("symbolIsin")
-            qty_f = row.get("quantity")
-            price_f = row.get("price")
-            if str(isin_f or "") == str(isin):
-                if qty_f in (None, quantity) and price_f in (None, price, float(price)):
-                    return True
+            if str(isin_f or "") != str(isin):
+                continue
+            qty_f = _as_int(row.get("quantity"))
+            price_f = _as_int(row.get("price"))
+            if qty_f in (None, int(quantity)) and price_f in (None, int(price)):
+                return True
         # Growth without a matching row: don't claim success on
         # partially-loaded data — False is the safe answer.
         return False

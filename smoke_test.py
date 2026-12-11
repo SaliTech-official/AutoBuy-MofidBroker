@@ -30,7 +30,7 @@ import locators
 from config import SYMBOL, QUANTITY, PRICE_MODE, PRICE
 from driver import initialize_driver, cleanup_all
 from broker import login, dismiss_announcement, get_broker_time
-from order import prepare_order, find_buy_button
+from order import prepare_order, find_buy_button, _symbol_matches
 
 from pathlib import Path
 
@@ -77,7 +77,7 @@ def main() -> int:
         try:
             summary = prepare_order(page, symbol=symbol)
             print(f"  prepared: {summary}")
-            if symbol and symbol not in summary["symbol"]:
+            if symbol and not _symbol_matches(summary["symbol"], symbol):
                 failures.append(
                     f"symbol mismatch: ticket {summary['symbol']!r} != {symbol!r}"
                 )

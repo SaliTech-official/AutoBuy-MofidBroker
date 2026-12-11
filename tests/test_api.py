@@ -759,3 +759,150 @@ def test_preopen_retry_works_with_a_time_only_clock(monkeypatch):
         client, _prepared(), timeout_fn=FakeClock(), now_fn=lambda: dtime(8, 44, 58)
     ) is True
     assert posts["n"] == 2
+
+
+# ── BUG-002: transport failures on submit — duplicate-order guard ──
+# A timeout (or any "sent, outcome unknown" failure) on POST /core/api/v2/order
+# means the order MAY have reached the broker even though no usable answer came
+# back. Blind retry is how duplicate orders happen (review guide §5.1).
+def test_timeout_with_order_in_list_is_success_not_a_retry(monkeypatch):
+    """The 'server did it but the answer got lost' scenario: exactly ONE submit."""
+    submits = {"n": 0}
+    burst_row = {"order": {"symbolIsin": ISIN, "quantity": 1, "price": 4540}}
+
+    class TimeoutAfterSend:
+        def request(self, *, method, url, headers, json_body):
+            if "/core/api/v2/order" in url:
+                submits["n"] += 1
+                raise EasyApiError(
+                    "POST /core/api/v2/order transport error: TimeoutError: Timeout 10000ms exceeded"
+                )
+            # baseline read is empty; after the (delivered!) submit the row shows up
+            rows = [] if submits["n"] == 0 else [burst_row]
+            return 200, json.dumps({"orders": rows})
+
+    client = EasyApiClient("tok", TimeoutAfterSend(), min_submit_interval=0)
+    monkeypatch.setattr(api_flow.time, "sleep", lambda s: None)
+    assert execute_buy_api(client, _prepared(), timeout_fn=FakeClock()) is True
+    assert submits["n"] == 1, "the order was delivered — a re-submit would duplicate it"
+
+
+def test_timeout_without_order_resubmits_only_after_the_lookup(monkeypatch):
+    """Nothing delivered → retry is fine, but only AFTER the order list says so."""
+    events = []
+
+    class TimeoutNothingDelivered:
+        def request(self, *, method, url, headers, json_body):
+            if "/core/api/v2/order" in url:
+                events.append("submit")
+                raise EasyApiError(
+                    "POST /core/api/v2/order transport error: TimeoutError: Timeout 10000ms exceeded"
+                )
+            if "/core/api/order" in url:
+                events.append("list")
+                return 200, json.dumps({"orders": []})
+            return 200, "{}"
+
+    client = EasyApiClient("tok", TimeoutNothingDelivered(), min_submit_interval=0)
+    monkeypatch.setattr(api_flow.time, "sleep", lambda s: None)
+    monkeypatch.setattr(api_flow, "API_BUY_MAX_ATTEMPTS", 2)
+    assert execute_buy_api(client, _prepared(), timeout_fn=FakeClock()) is False
+    assert events.count("submit") == 2
+    # a lookup strictly between the first submit and its retry: the retry
+    # only happens because the order list said nothing was delivered
+    first = events.index("submit")
+    second = events.index("submit", first + 1)
+    assert any(e == "list" for e in events[first + 1:second])
+
+
+def test_provably_undelivered_errors_retry_without_a_lookup(monkeypatch):
+    """Connection-refused (pre-send) is free to retry — the pre-open burst
+    must not pay for order-list round trips on spurious network blips."""
+    events = []
+
+    class Refused:
+        def request(self, *, method, url, headers, json_body):
+            if "/core/api/v2/order" in url:
+                events.append("submit")
+                raise EasyApiError(
+                    "POST /core/api/v2/order transport error: Error: net::ERR_CONNECTION_REFUSED"
+                )
+            if "/core/api/order" in url:
+                events.append("list")
+                return 200, json.dumps({"orders": []})
+            return 200, "{}"
+
+    client = EasyApiClient("tok", Refused(), min_submit_interval=0)
+    monkeypatch.setattr(api_flow.time, "sleep", lambda s: None)
+    monkeypatch.setattr(api_flow, "API_BUY_MAX_ATTEMPTS", 3)
+    assert execute_buy_api(client, _prepared(), timeout_fn=FakeClock()) is False
+    assert events.count("submit") == 3
+    # only the baseline read touches the order list, never a per-error lookup
+    assert events.count("list") == 1
+
+
+def test_submit_failure_classification():
+    undelivered = api_flow.submit_failure_proved_undelivered
+    assert undelivered(EasyApiError("transport error: Error: net::ERR_CONNECTION_REFUSED"))
+    assert undelivered(EasyApiError("POST /x → HTTP 429: rate limited"))
+    assert undelivered(EasyApiError("POST /x → HTML body (WAF challenge) with HTTP 403"))
+    assert not undelivered(EasyApiError("transport error: TimeoutError: Timeout 10000ms exceeded"))
+    assert not undelivered(EasyApiError("POST /x → HTTP 502: bad gateway"))
+    assert not undelivered(EasyApiError("transport error: Error: net::ERR_CONNECTION_RESET"))
+    # the cause chain counts too
+    outer = EasyApiError("wrapped")
+    outer.__cause__ = EasyApiError("net::ERR_NAME_NOT_RESOLVED")
+    assert undelivered(outer)
+
+
+# ── BUG-005: Ctrl+C during the API burst ─────────────────
+def test_execute_buy_api_honours_should_stop(monkeypatch):
+    submits = {"n": 0}
+
+    class Rejecting:
+        def request(self, *, method, url, headers, json_body):
+            if "/core/api/v2/order" in url:
+                submits["n"] += 1
+                return 200, json.dumps({})
+            return 200, json.dumps({"orders": []})
+
+    client = EasyApiClient("tok", Rejecting(), min_submit_interval=0)
+    monkeypatch.setattr(api_flow.time, "sleep", lambda s: None)
+    stop = iter([False, True, True, True])
+    assert execute_buy_api(
+        client, _prepared(), timeout_fn=FakeClock(), should_stop=lambda: next(stop)
+    ) is False
+    assert submits["n"] == 1, "no submit may fire after Ctrl+C"
+
+
+# ── BUG-010: post-crash duplicate guard must respect the baseline ──
+def test_order_already_present_uses_the_burst_baseline():
+    """A matching row that predates the burst must NOT count as 'already present'."""
+    old_row = {"order": {"symbolIsin": ISIN, "quantity": 1, "price": 4540}}
+    routes = default_routes(orders=[old_row])
+    client = make_client(routes)
+    prepared = _prepared()
+
+    # no baseline (legacy behaviour): any identical row counts
+    assert api_flow.order_already_present(client, prepared) is True
+
+    # with the burst baseline, the pre-existing row is NOT growth → False
+    prepared["_baseline"] = [old_row]
+    assert api_flow.order_already_present(client, prepared) is False
+
+
+def test_order_appeared_matches_string_prices():
+    """API rows may carry numbers as strings; '4540' must match price 4540."""
+    row = {"order": {"symbolIsin": ISIN, "quantity": "1", "price": "4540"}}
+    routes = default_routes(orders=[row])
+    client = make_client(routes)
+    assert client.order_appeared(isin=ISIN, quantity=1, price=4540, baseline=[]) is True
+
+
+# ── BUG-006: createDateTime must match the captured toLocaleString shape ──
+def test_create_datetime_has_no_leading_zeros_on_date_parts():
+    """JS toLocaleString('en-US') renders 2026-01-05 as '1/5/2026', never '01/05/2026'."""
+    build = EasyApiClient.build_buy_payload
+    now = datetime(2026, 1, 5, 9, 3, 7, tzinfo=TEHRAN_TZ)
+    dt = build(isin=ISIN, symbol_name=NAME, quantity=1, price=1, commission=0, now=now)["order"]["createDateTime"]
+    assert dt == "1/5/2026, 9:03:07 AM"

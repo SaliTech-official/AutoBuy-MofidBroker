@@ -145,7 +145,8 @@ Examples:
         "--verify-order",
         action="store_true",
         default=True,
-        help="Verify order appears in orders list after buy (default: on)",
+        help="Verify order appears in orders list after buy "
+             "(on by default — this flag is a no-op kept for compatibility; use --no-verify to disable)",
     )
     parser.add_argument(
         "--no-verify",
@@ -413,6 +414,7 @@ def main(argv=None):
     ui_ready = False   # True once the on-page clock / order ticket are usable
     browser_lost = False  # set when the Playwright session died mid-run
     buy_started = False   # True from the first submit attempt onwards
+    exit_code = 0         # non-zero when the run failed (BUG-003)
     try:
         # ── Auth: cached API token first (ADR-005), Playwright login otherwise ──
         page = initialize_driver()
@@ -497,6 +499,7 @@ def main(argv=None):
                     prepared_api["client"],
                     prepared_api,
                     now_fn=now_fn or prepared_api.get("clock"),
+                    should_stop=lambda: _shutdown_requested,
                 )
             except BrowserGone:
                 raise
@@ -504,7 +507,7 @@ def main(argv=None):
                 require_live_browser(e)
                 logger.error("API buy failed (%s) — falling back to UI buy.", e)
                 success = None
-            if success is False:
+            if success is False and not _shutdown_requested:
                 # API explicitly stopped (e.g. 2xx-but-not-verified or broker rejection):
                 # do NOT auto-click the UI on top — require manual check.
                 logger.error("API buy reported failure — NOT falling back to UI (duplicate-order risk). Manual check required.")
@@ -529,14 +532,21 @@ def main(argv=None):
                 else:
                     logger.info("Order list clean after API crash — re-preparing via UI before UI buy.")
                     prepare_order(page, symbol=symbol)
-                    success = execute_buy(page)
+                    success = execute_buy(page, symbol=symbol, should_stop=lambda: _shutdown_requested)
             else:
-                success = execute_buy(page)
+                success = execute_buy(page, symbol=symbol, should_stop=lambda: _shutdown_requested)
 
-        if success:
+        if _shutdown_requested:
+            logger.warning(
+                "Interrupted by user during/after the buy burst%s — an order may "
+                "already have reached the broker; check the orders tab manually.",
+                instance_info,
+            )
+        elif success:
             logger.info("🎉 Trade completed successfully%s.", instance_info)
         else:
             logger.error("💥 Trade failed%s. Check the browser manually.", instance_info)
+            exit_code = 1
 
     except KeyboardInterrupt:
         logger.info("Interrupted by user (Ctrl+C)%s.", instance_info)
@@ -545,6 +555,7 @@ def main(argv=None):
         _shutdown_now(logger, instance_info, str(e), buy_started)
     except TimeoutError as e:
         logger.error("Timeout%s: %s", instance_info, e)
+        exit_code = 1
     except Exception as e:
         # Any Playwright "target closed" error that escaped a retry loop ends
         # the run with one line instead of a traceback.
@@ -552,6 +563,7 @@ def main(argv=None):
             browser_lost = True
             _shutdown_now(logger, instance_info, str(e), buy_started)
         logger.exception("Unexpected error%s: %s", instance_info, e)
+        exit_code = 1
     finally:
         # Allow user to inspect, but in small sleep chunks so Ctrl+C can break through
         if not _shutdown_requested and not browser_lost:
@@ -565,6 +577,11 @@ def main(argv=None):
                 time.sleep(0.5)
         cleanup_all()
         logger.info("Done%s.", instance_info)
+
+    # A failed run must exit non-zero (schedulers/monitors rely on it);
+    # success and user interrupts return normally (exit 0).
+    if exit_code:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

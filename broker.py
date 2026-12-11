@@ -29,6 +29,11 @@ logger = logging.getLogger(__name__)
 # closing auction; anything after is stale/after-hours)
 MARKET_LATEST = dt_time(15, 30, 0)
 
+# Sentinel returned when no broker toast could be captured. Callers treat it
+# as an AMBIGUOUS outcome ("the click may have been accepted") — never as a
+# plain rejection.
+NO_NOTIFICATION = "(no notification found)"
+
 
 # ── Login ───────────────────────────────────────────────
 def login(page: Page) -> bool:
@@ -56,7 +61,11 @@ def login(page: Page) -> bool:
         except Exception as e:
             # Ctrl+C kills the driver: another attempt cannot work.
             require_live_browser(e)
-            raise
+            # Any other error (transient network failure on goto, a slow
+            # identity provider, …) is worth another attempt — the loop is
+            # bounded by LOGIN_MAX_ATTEMPTS (BUG-004).
+            logger.warning("Login attempt %d failed (%s) — retrying...", attempt, e)
+            time.sleep(1.0)
 
     logger.error("Login failed after %d attempts.", LOGIN_MAX_ATTEMPTS)
     return False
@@ -185,7 +194,7 @@ def is_order_accepted(broker_message: str) -> bool:
     The bot only claims success on a clean success signal.
     """
     msg = broker_message.lower()
-    if "(no notification found)" in msg:
+    if NO_NOTIFICATION in msg:
         return False
     if any(kw in msg for kw in locators.FAILURE_KEYWORDS):
         return False
@@ -200,7 +209,7 @@ def capture_broker_notification(page: Page, timeout=NOTIFY_TIMEOUT) -> str:
     Capture the broker's response toast:
     1. Poll known toast selectors for up to `timeout` seconds total.
     2. Fall back to an in-page keyword scan.
-    Returns the matched text or '(no notification found)'.
+    Returns the matched text or NO_NOTIFICATION (the ambiguous sentinel).
     """
     selectors = locators.NOTIFICATION_SELECTORS
     end = time.time() + timeout
@@ -234,4 +243,4 @@ def capture_broker_notification(page: Page, timeout=NOTIFY_TIMEOUT) -> str:
     except Exception as e:
         logger.debug("DOM scan for notification failed: %s", e)
 
-    return "(no notification found)"
+    return NO_NOTIFICATION
