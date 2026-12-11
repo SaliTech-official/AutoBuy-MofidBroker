@@ -13,7 +13,7 @@ from selenium.common.exceptions import TimeoutException
 ONLINE_URL = "https://d.easytrader.ir/"
 DEFAULT_TIMEOUT = 20
 LOGIN_TIMEOUT = 20
-CHROMEDRIVER_PATH = r"C:\Users\Mahdi\.cache\selenium\chromedriver\win64\148.0.7778.97\chromedriver.exe"
+CHROMEDRIVER_PATH = r"C:\path\to\chromedriver.exe"  # legacy reference only — was a personal machine path
 
 
 # ---------- Driver Setup ----------
