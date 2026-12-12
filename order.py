@@ -28,6 +28,7 @@ from broker import (
     dismiss_announcement,
 )
 from driver import require_live_browser
+from easy_api import price_band_error
 
 logger = logging.getLogger(__name__)
 
@@ -240,6 +241,13 @@ def prepare_order(
 
     if price_mode == "fixed":
         final_price = _fill_verified(page, price_input, price)
+        # Fail fast on an out-of-band price — the broker refuses it anyway
+        # (code 7003): better to abort at prep than at the opening bell.
+        lo = _read_number(page.locator(locators.MIN_PRICE_CHIP).first.inner_text(timeout=2000))
+        hi = _read_number(page.locator(locators.MAX_PRICE_CHIP).first.inner_text(timeout=2000))
+        band_err = price_band_error(final_price, lo, hi)
+        if band_err:
+            raise RuntimeError(band_err)
     elif price_mode == "ceiling":
         chip = page.locator(locators.MAX_PRICE_CHIP).first
         chip.click(timeout=ms)

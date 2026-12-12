@@ -508,9 +508,13 @@ def main(argv=None):
                 logger.error("API buy failed (%s) — falling back to UI buy.", e)
                 success = None
             if success is False and not _shutdown_requested:
-                # API explicitly stopped (e.g. 2xx-but-not-verified or broker rejection):
-                # do NOT auto-click the UI on top — require manual check.
-                logger.error("API buy reported failure — NOT falling back to UI (duplicate-order risk). Manual check required.")
+                # API explicitly stopped: either a final broker refusal (nothing
+                # was placed — see the line above) or an unverified submit with
+                # duplicate-order risk. Do NOT auto-click the UI on top.
+                logger.error(
+                    "API buy reported failure — not falling back to UI automatically "
+                    "(duplicate-order safety). See the reason logged above."
+                )
         if success is None and not ui_ready:
             # Cached-token run without a logged-in browser: the UI fallback
             # needs a real session first.

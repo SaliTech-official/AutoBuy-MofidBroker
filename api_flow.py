@@ -44,9 +44,11 @@ from easy_api import (
     ORDER_WINDOW_OPEN,
     OMS_CODES_NOT_OPEN,
     OMS_CODE_ORDER_INTERVAL,
+    OMS_CODE_PRICE_BAND,
     TEHRAN_TZ,
     buying_power,
     parse_oms_error,
+    price_band_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -119,6 +121,11 @@ def resolve_price(md: dict, price_mode: str, price: int) -> int:
         p = int(price or 0)
         if p <= 0:
             raise ApiFlowError("PRICE_MODE=fixed requires PRICE > 0.")
+        # Fail fast on an out-of-band price: the broker refuses it anyway
+        # (code 7003) — much better to know now than at the opening bell.
+        band_err = price_band_error(p, md.get("lowAllowedPrice"), md.get("highAllowedPrice"))
+        if band_err:
+            raise ApiFlowError(band_err)
         return p
     if mode == "ceiling":
         p = int(md.get("highAllowedPrice") or 0)
@@ -563,9 +570,17 @@ def execute_buy_api(
 
         attempts += 1
         if outcome.kind == SUBMIT_REJECTED:
+            hint = ""
+            if outcome.code == OMS_CODE_PRICE_BAND or "محدوده" in outcome.message:
+                hint = (
+                    f" Allowed band at prep: [{prepared.get('low_allowed')}.."
+                    f"{prepared.get('high_allowed')}] Rial — use PRICE_MODE=ceiling "
+                    f"or a price inside the band."
+                )
             logger.info(
-                "Attempt %d/%d: broker rejected (code %s): %s — not re-submitting.",
-                attempts, max_attempts, outcome.code, outcome.message,
+                "Attempt %d/%d: broker rejected (code %s): %s — nothing was placed, "
+                "not re-submitting.%s",
+                attempts, max_attempts, outcome.code, outcome.message, hint,
             )
             return False
 

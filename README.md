@@ -265,6 +265,7 @@ All logs write to console (stdout) and `autobuy.log` (configurable via `LOG_FILE
 | "Target time already passed" | Start earlier, or pass a later `--time` |
 | "Order not accepted after all retries" | Manual check; broker may have rejected due to price/quantity |
 | `11000` / `8702` in the log | The session is not open (or already closed). The burst retries these for free; if it exhausts `API_PREOPEN_MAX_ATTEMPTS`, the target is too far from 08:45 or the market is closed today |
+| `7003` in the log | `PRICE` is outside today's allowed band. Use `PRICE_MODE=ceiling` (always in-band) or a price inside the band the log prints |
 | `8006` in the log | Order value is below the **500 000 Toman** minimum — raise `QUANTITY` |
 | Ctrl+C before the buy | Stops immediately: `Stop requested — leaving the clock wait`, then `Exiting before buy` and exit 0. The console event also kills the Playwright driver, so cleanup may log `Browser was already closed` — that is expected, not an error (ADR-007) |
 | Ctrl+C during/after the buy | The run stops too, with a `check the orders tab manually` warning — an order may already have reached the broker |
