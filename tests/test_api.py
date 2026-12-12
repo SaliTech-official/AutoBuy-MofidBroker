@@ -147,9 +147,40 @@ def test_resolve_price_reference_uses_closing():
 
 
 def test_resolve_price_fixed():
-    assert resolve_price(MD, "fixed", 5000) == 5000
+    # MD band is 4280..4540 — only in-band prices are accepted
+    assert resolve_price(MD, "fixed", 4540) == 4540
+    assert resolve_price(MD, "fixed", 4280) == 4280
+    assert resolve_price(MD, "fixed", 4400) == 4400
     with pytest.raises(ApiFlowError):
         resolve_price(MD, "fixed", 0)
+
+
+def test_resolve_price_fixed_rejects_out_of_band():
+    """A fixed price outside the band is refused by the broker anyway (7003) —
+    catch it at preparation, not at the opening bell."""
+    with pytest.raises(ApiFlowError) as exc:
+        resolve_price(MD, "fixed", 5000)   # above ceiling 4540
+    assert "4,540" in str(exc.value) and "7003" in str(exc.value)
+
+    with pytest.raises(ApiFlowError) as exc:
+        resolve_price(MD, "fixed", 4000)   # below floor 4280
+    assert "4,280" in str(exc.value)
+
+    # unknown band (missing fields) must never block
+    assert resolve_price({}, "fixed", 5000) == 5000
+
+
+def test_price_band_error_helper():
+    from easy_api import price_band_error
+
+    assert price_band_error(4400, 4280, 4540) is None
+    assert price_band_error(4540, 4280, 4540) is None
+    assert price_band_error(4280, 4280, 4540) is None
+    assert price_band_error(5000, 4280, 4540) is not None
+    assert price_band_error(4000, 4280, 4540) is not None
+    # missing/zero band fields → never block
+    assert price_band_error(5000, None, 0) is None
+    assert price_band_error(0, None, None) is None
 
 
 def test_resolve_price_missing_fields():
@@ -906,3 +937,43 @@ def test_create_datetime_has_no_leading_zeros_on_date_parts():
     now = datetime(2026, 1, 5, 9, 3, 7, tzinfo=TEHRAN_TZ)
     dt = build(isin=ISIN, symbol_name=NAME, quantity=1, price=1, commission=0, now=now)["order"]["createDateTime"]
     assert dt == "1/5/2026, 9:03:07 AM"
+
+
+# ── 7003 price-band rejection (captured live 2026-12-12) ──
+CAPTURED_PRICE_BAND = {
+    "isSuccessful": False,
+    "id": "1121BnWUPNSb7003",
+    "message": "7003: قیمت خارج از محدوده مجاز می‌باشد",
+    "omsError": [{
+        "error": "قیمت خارج از محدوده مجاز می‌باشد",
+        "code": 7003,
+        "name": "OmsCustomError",
+    }],
+}
+
+
+def test_classify_price_band_body_is_a_plain_rejection():
+    out = classify_submit_response(CAPTURED_PRICE_BAND)
+    assert out.kind == "rejected"
+    assert out.code == 7003
+
+
+def test_band_rejection_logs_the_allowed_band_and_stops(monkeypatch, caplog):
+    """The 7003 stop message must tell the user the band and the fix."""
+    posts = {"n": 0}
+
+    class Rejecting:
+        def request(self, *, method, url, headers, json_body):
+            if "/core/api/v2/order" in url:
+                posts["n"] += 1
+                return 200, json.dumps(CAPTURED_PRICE_BAND)
+            return 200, json.dumps({"orders": []})
+
+    client = EasyApiClient("tok", Rejecting(), min_submit_interval=0)
+    monkeypatch.setattr(api_flow.time, "sleep", lambda s: None)
+    prepared = dict(_prepared(), low_allowed=4280, high_allowed=4540)
+    with caplog.at_level("INFO", logger="api_flow"):
+        assert execute_buy_api(client, prepared, timeout_fn=FakeClock()) is False
+    assert posts["n"] == 1   # a band violation never changes: no blind retries
+    joined = " ".join(r.getMessage() for r in caplog.records)
+    assert "7003" in joined and "PRICE_MODE=ceiling" in joined

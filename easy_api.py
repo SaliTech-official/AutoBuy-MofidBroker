@@ -147,6 +147,37 @@ OMS_CODES_NOT_OPEN = frozenset({OMS_CODE_ORDER_WINDOW, OMS_CODE_GROUP_INACTIVE})
 # and the answer is identical, so it stays a plain rejection (captured live
 # 2026-10-18).
 OMS_CODE_MIN_ORDER_VALUE = 8006
+# 7003 "قیمت خارج از محدوده مجاز می‌باشد" — the price is outside today's
+# allowed band [lowAllowedPrice..highAllowedPrice]. A plain rejection: the
+# same price is refused identically forever (captured live 2026-12-12).
+OMS_CODE_PRICE_BAND = 7003
+
+
+def price_band_error(price: int, low: int | None, high: int | None) -> str | None:
+    """Error message when `price` is outside the [low..high] allowed band.
+
+    None when the price is acceptable or the band is unknown (missing/zero
+    fields must never block an order). Used as a fail-fast check: a band
+    violation is refused by the broker anyway (code 7003), so it is far
+    better to catch it at preparation time than at the opening bell.
+    """
+    try:
+        p, lo, hi = int(price), int(low or 0), int(high or 0)
+    except (TypeError, ValueError):
+        return None
+    if hi and p > hi:
+        return (
+            f"PRICE={p:,} Rial is above today's allowed ceiling {hi:,} "
+            f"(band {lo:,}..{hi:,}) — the broker will refuse it (code 7003). "
+            f"Lower PRICE or use PRICE_MODE=ceiling."
+        )
+    if lo and p < lo:
+        return (
+            f"PRICE={p:,} Rial is below today's allowed floor {lo:,} "
+            f"(band {lo:,}..{hi:,}) — the broker will refuse it (code 7003). "
+            f"Raise PRICE or use PRICE_MODE=ceiling."
+        )
+    return None
 
 
 def parse_oms_error(resp) -> dict | None:
