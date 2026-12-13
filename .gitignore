@@ -1,6 +1,11 @@
 # Credentials — never commit
 .env
 
+# Multi-instance launcher (run_many.py): config holds account credentials
+run_many*.json
+chrome-profiles/
+logs/
+
 # Logs (autobuy.log and any per-instance LOG_FILE)
 *.log
 # Cached API session token (JSON, chmod 0600) — never commit

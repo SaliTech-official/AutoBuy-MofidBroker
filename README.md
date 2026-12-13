@@ -194,6 +194,20 @@ INSTANCE_ID=kalan CHROME_USER_DATA_DIR=C:\chrome-kalan SYMBOL=کالن QUANTITY=
 
 Each instance has its own Chrome profile (no cookie/login conflicts) and tagged log lines.
 
+### Many accounts/symbols in one run (`run_many.py`)
+
+Put the rows in `run_many.json` (git-ignored; keep credentials in env vars) and:
+
+```bash
+python run_many.py --config run_many.json
+python run_many.py --config run_many.json --dry-run   # show the plan only
+```
+
+Each row launches an independent `main.py` **process** (own Chrome profile,
+own token cache, own log) — the same as separate terminals, just automated.
+Nothing about the per-account timing or the broker's 300 ms submit gate
+changes. See the docstring of `run_many.py` for the row format.
+
 ---
 
 ## Workflow
