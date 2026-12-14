@@ -60,6 +60,7 @@ import locators_asa
 # ── Traffic filtering / redaction ───────────────────────
 # Static assets and analytics noise: never recorded.
 _SKIP_URL = re.compile(
+    r"^chrome(?:-untrusted)?://|^data:|^blob:|^about:|"
     r"raven|sentry|/envelope/|\.js($|\?)|\.css($|\?)|\.woff2?(%|\?|$)|"
     r"\.png($|\?)|\.svg($|\?)|\.jpg($|\?)|\.ico($|\?)|\.map($|\?)|"
     r"\.ttf($|\?)|\.gif($|\?)|livechat",
@@ -415,7 +416,10 @@ def _mask_url_query(url: str) -> str:
 def _endpoint_template(url: str) -> str:
     """Normalize a URL to `host/path-template` (query stripped, ids masked)."""
     m = re.search(r"https?://([^/]+)(/[^?]*)?", url)
-    host = m.group(1) if m else "?"
+    if not m:
+        # non-http(s) URLs (chrome://, data:, ...) — must never crash the report
+        return (url.split("?")[0] or url)[:150]
+    host = m.group(1)
     path = (m.group(2) or "/").split("?")[0]
     path = re.sub(r"/[0-9a-fA-F-]{8,}(/|$)", r"/{id}\1", path)
     path = re.sub(r"/\d+(/|$)", r"/{n}\1", path)

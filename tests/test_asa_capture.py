@@ -104,6 +104,38 @@ def test_mask_url_query_hides_tokens():
     assert "a=1" in out
 
 
+def test_endpoint_template_never_crashes_on_non_http_urls():
+    """A new-tab page put chrome:// URLs in the capture and crashed the
+    report generator ('NoneType' has no attribute 'group') — regression."""
+    t = asa_capture._endpoint_template("chrome://favicon2/?size=24&x=1")
+    assert t and "?" not in t
+    t2 = asa_capture._endpoint_template("chrome-untrusted://new-tab-page/one-google-bar?paramsencoded=")
+    assert t2
+
+
+def test_chrome_scheme_urls_are_skipped_by_recorder():
+    class FakeReq:
+        method = "GET"
+        url = "chrome://favicon2/?size=24"
+        headers = {}
+        post_data = None
+
+    rec = asa_capture.TrafficRecorder()
+    rec._on_request(FakeReq())
+    assert rec.records == []
+
+
+def test_generate_report_survives_chrome_urls(tmp_path):
+    records = _sample_records() + [
+        {"type": "request", "ts": "t9", "method": "GET",
+         "url": "chrome-untrusted://new-tab-page/one-google-bar?paramsencoded=",
+         "headers": {}},
+    ]
+    out = tmp_path / "r.md"
+    asa_capture.generate_report(records, [], [], str(out))  # must not raise
+    assert "AsaTrader" in out.read_text(encoding="utf-8")
+
+
 # ── SafeSubmitGate ──────────────────────────────────────
 def test_gate_aborts_mutating_when_armed():
     gate = asa_capture.SafeSubmitGate(context=None)
