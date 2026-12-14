@@ -121,3 +121,45 @@ def test_main_dry_run_prints_plan(tmp_path, capsys):
     rc = asa_run_many.main(["--config", path, "--dry-run"])
     out = capsys.readouterr().out
     assert rc == 0 and "DRY-RUN" in out and "IRO1KSHJ0001" in out
+
+
+# ── PRICE=ceiling (live band, parity with Mofid) ─────────────────────
+def test_price_ceiling_resolves_from_band(monkeypatch, capsys, tmp_path):
+    class _Client:
+        def resolve_nscid(self, symbol):
+            return "IRO1FROMSYM00"
+
+    monkeypatch.setattr(asa_run, "build_client", lambda path="": _Client())
+    monkeypatch.setattr(
+        asa_run, "fetch_ceiling_band",
+        lambda client, isin, seconds=8.0: {"low": 12000, "high": 13000, "how": "x"})
+    rc = asa_run.main(["--isin", "IRO1NOVN0001", "--price", "ceiling",
+                       "--quantity", "500", "--dry-run"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "12000..13000" in out and "COMPARE" in out
+    assert "'price': 13000" in out
+
+
+def test_price_ceiling_failure_blocks_order(monkeypatch, capsys):
+    monkeypatch.setattr(asa_run, "build_client", lambda path="": object())
+
+    def _refuse(*a, **k):
+        raise asa_flow.AsaFlowError("band refused")
+
+    monkeypatch.setattr(asa_run, "fetch_ceiling_band", _refuse)
+    rc = asa_run.main(["--isin", "IRO1NOVN0001", "--price", "ceiling",
+                       "--quantity", "500", "--dry-run"])
+    out = capsys.readouterr().out
+    assert rc == 2 and "band refused" in out
+
+
+def test_run_many_row_price_ceiling(tmp_path):
+    path = tmp_path / "rows.json"
+    path.write_text(json.dumps([{"id": "a", "ISIN": "IRO1NOVN0001",
+                                 "PRICE": "ceiling", "QUANTITY": 500}]),
+                    encoding="utf-8")
+    rows = asa_run_many.load_rows(path)
+    assert rows[0]["PRICE"] == "ceiling"
+    args = asa_run_many.row_args(rows[0])
+    assert args[args.index("--price") + 1] == "ceiling"

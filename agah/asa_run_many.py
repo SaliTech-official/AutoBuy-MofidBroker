@@ -68,12 +68,21 @@ def load_rows(path: str | os.PathLike) -> list[dict]:
         if not (has_symbol or has_isin):
             raise ConfigError(f"{where} ({rid}): needs SYMBOL or ISIN.")
         for key in _REQUIRED:
+            val = row.get(key)
+            if key == "PRICE" and str(val).strip().lower() == "ceiling":
+                continue  # live price band — resolved at run time
             try:
-                if int(row.get(key)) <= 0:
+                if int(val) <= 0:
                     raise ValueError
             except (TypeError, ValueError):
-                raise ConfigError(f"{where} ({rid}): {key} must be a positive integer.") from None
+                raise ConfigError(
+                    f"{where} ({rid}): {key} must be a positive integer "
+                    '(or PRICE: "ceiling").') from None
         row = dict(row)
+        if str(row.get("PRICE")).strip().lower() == "ceiling":
+            row["PRICE"] = "ceiling"
+        else:
+            row["PRICE"] = int(row["PRICE"])
         row["id"] = rid
         rows.append(row)
     ids = [r["id"] for r in rows]
@@ -86,7 +95,7 @@ def row_args(row: dict) -> list[str]:
     """argv for one agah/asa_run.py process."""
     args = [
         sys.executable, str(ASA_RUN),
-        "--price", str(int(row["PRICE"])),
+        "--price", str(row["PRICE"]),
         "--quantity", str(int(row["QUANTITY"])),
         "--session", str(row.get("SESSION") or "asa-token.json"),
     ]
