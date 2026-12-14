@@ -60,9 +60,9 @@ import locators_asa
 # ── Traffic filtering / redaction ───────────────────────
 # Static assets and analytics noise: never recorded.
 _SKIP_URL = re.compile(
-    r"raven|sentry|/envelope/|\\.js($|\\?)|\\.css($|\\?)|\\.woff2?(%|\\?|$)|"
-    r"\\.png($|\\?)|\\.svg($|\\?)|\\.jpg($|\\?)|\\.ico($|\\?)|\\.map($|\\?)|"
-    r"\\.ttf($|\\?)|\\.gif($|\\?)|livechat",
+    r"raven|sentry|/envelope/|\.js($|\?)|\.css($|\?)|\.woff2?(%|\?|$)|"
+    r"\.png($|\?)|\.svg($|\?)|\.jpg($|\?)|\.ico($|\?)|\.map($|\?)|"
+    r"\.ttf($|\?)|\.gif($|\?)|livechat",
     re.IGNORECASE,
 )
 
@@ -373,6 +373,14 @@ class SafeSubmitGate:
 
     def arm(self):
         self.armed = True
+        # Layer 1 is registered ONLY here. Before the buy click the browser
+        # runs completely un-intercepted — a catch-all route from startup can
+        # stall SPA boot (the recorder's passive listeners still log all
+        # traffic from the very first navigation).
+        try:
+            self.context.route("**/*", self._handler)
+        except Exception:
+            pass
         try:
             for page in self.context.pages:
                 self.install_page_patches(page)
@@ -533,6 +541,56 @@ def generate_report(records: list[dict], gate: list[dict], in_page: list[dict], 
     Path(out_path).write_text("\n".join(lines), encoding="utf-8")
 
 
+# ── HAR fallback (zero-automation) ──────────────────────
+def records_from_har(har_path) -> list[dict]:
+    """
+    Convert a DevTools HAR export into TrafficRecorder-style records.
+
+    The zero-automation fallback: when the SPA will not load inside the
+    automated browser, capture in your NORMAL browser with DevTools request
+    blocking enabled (see docs/asa-capture_FA.md), export the HAR, and feed
+    it here. The same redaction rules apply — secrets never reach the report.
+    """
+    data = json.loads(Path(har_path).read_text(encoding="utf-8"))
+    records: list[dict] = []
+    for e in data.get("log", {}).get("entries", []):
+        req = e.get("request") or {}
+        resp = e.get("response") or {}
+        url = req.get("url", "")
+        if not url or _SKIP_URL.search(url):
+            continue
+        headers = {
+            h.get("name", ""): _redact_value(h.get("name", ""), h.get("value", ""))
+            for h in req.get("headers", [])
+        }
+        post = (req.get("postData") or {}).get("text")
+        records.append(
+            {
+                "ts": e.get("startedDateTime", ""),
+                "type": "request",
+                "method": req.get("method", "GET"),
+                "url": url,
+                "headers": headers,
+                "body": _truncate(_redact_body(post)),
+            }
+        )
+        content = resp.get("content") or {}
+        body = content.get("text")
+        mime = content.get("mimeType", "")
+        records.append(
+            {
+                "ts": e.get("startedDateTime", ""),
+                "type": "response",
+                "method": req.get("method", "GET"),
+                "url": url,
+                "status": resp.get("status", 0),
+                "content_type": mime,
+                "body": _truncate(body) if body and ("json" in mime or "text" in mime) else None,
+            }
+        )
+    return records
+
+
 # ── Orchestration ───────────────────────────────────────
 def _first_fillable(page, selectors):
     for sel in selectors:
@@ -575,6 +633,9 @@ def main(argv=None):
     parser.add_argument("--profile", default="chrome-profiles/asa",
                         help="Chrome profile dir (session reuse between runs)")
     parser.add_argument("--no-prefill", action="store_true", help="never pre-fill AGAH_USER/AGAH_PASS")
+    parser.add_argument("--parse-har", default="",
+                        help="HAR fallback: convert a DevTools HAR export into the report "
+                             "(no browser is opened; see docs/asa-capture_FA.md)")
     parser.add_argument("--symbol", default="the symbol you usually buy",
                         help="only used in the prompts, to remind you what to open")
     args = parser.parse_args(argv)
@@ -589,6 +650,25 @@ def main(argv=None):
     report_path = out_dir / "asa-api-report.md"
     shot_path = out_dir / f"asa-after-gate-{ts}.png"
 
+    if args.parse_har:
+        try:
+            records = records_from_har(args.parse_har)
+        except Exception as e:
+            logger.error("cannot read HAR %s: %s", args.parse_har, e)
+            return 2
+        har_ndjson = out_dir / f"asa-network-har-{ts}.ndjson"
+        with open(har_ndjson, "w", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        generate_report(records, [], [], str(report_path))
+        logger.info("HAR converted: %d records → %s", len(records), har_ndjson)
+        logger.info("Report → %s", report_path)
+        logger.info(
+            "Note: gate sections are empty in HAR mode — the buy request you "
+            "blocked via DevTools appears under 'Every mutating request seen'."
+        )
+        return 0
+
     from playwright.sync_api import sync_playwright
 
     logger.info("=" * 60)
@@ -597,16 +677,32 @@ def main(argv=None):
     logger.info("=" * 60)
 
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
+        launch_kwargs = dict(
             user_data_dir=str(Path(args.profile)),
             channel="chrome",
             headless=False,
             viewport={"width": 1600, "height": 1000},
             locale="fa-IR",
+            args=[
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-blink-features=AutomationControlled",
+            ],
+            ignore_default_args=["--enable-automation"],
+            chromium_sandbox=True,
         )
+        try:
+            context = p.chromium.launch_persistent_context(**launch_kwargs)
+        except Exception as e:
+            logger.warning("launch with sandbox failed (%s) — retrying without", e)
+            launch_kwargs["chromium_sandbox"] = False
+            context = p.chromium.launch_persistent_context(**launch_kwargs)
         recorder = TrafficRecorder()
         gate = SafeSubmitGate(context)
-        context.route("**/*", gate._handler)
+        # NOTE: the gate's route registers at arm() time, not here — see
+        # SafeSubmitGate.arm. Until then the browser is fully un-intercepted.
 
         def attach_page(pg):
             recorder.attach(pg)
@@ -622,6 +718,16 @@ def main(argv=None):
         except Exception as e:
             logger.warning("goto: %s (continuing — the window is open)", e)
 
+        # If the SPA loader hangs (anti-bot / first-run), reload once.
+        try:
+            page.wait_for_timeout(12000)
+            body_text = (page.locator("body").inner_text(timeout=3000) or "").strip()
+            if len(body_text) < 120 and "بارگذاری" in body_text:
+                logger.info("Still on the loading screen — reloading once ...")
+                page.reload(wait_until="domcontentloaded", timeout=45000)
+        except Exception:
+            pass
+
         if not args.no_prefill:
             _try_prefill(page, logger)
 
@@ -629,6 +735,9 @@ def main(argv=None):
             "\nSTEP 1 — Log in inside the opened browser window "
             "(captcha / SMS code are yours to type).\n"
             "      If the profile is reused, you may already be logged in.\n"
+            "      If the page is stuck on the loading screen: press Ctrl+F5 once,\n"
+            "      or close and re-run with --url https://online.agah.com/login\n"
+            "      (last resort: the HAR path in docs/asa-capture_FA.md).\n"
             "      Press Enter here when the trading dashboard is visible ... "
         )
 
