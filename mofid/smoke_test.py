@@ -34,7 +34,7 @@ from order import prepare_order, find_buy_button, _symbol_matches
 
 from pathlib import Path
 
-OUT = Path(__file__).parent / "artifacts"
+OUT = Path(__file__).resolve().parent.parent / "artifacts"
 
 
 def shot(page: Page, name: str) -> None:

@@ -7,8 +7,12 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-# Load .env file if present (for local development)
-env_path = Path(__file__).parent / ".env"
+# Load .env file if present (for local development).
+# The .env lives at the REPO ROOT (this module is in mofid/); fall back to
+# the module dir for any legacy flat layout.
+env_path = Path(__file__).resolve().parent.parent / ".env"
+if not env_path.exists():
+    env_path = Path(__file__).parent / ".env"
 if env_path.exists():
     load_dotenv(env_path)
 

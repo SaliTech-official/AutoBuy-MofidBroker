@@ -46,7 +46,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-PROJECT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = Path(__file__).resolve().parent.parent
 
 # Keys handled by the launcher itself (not passed through as env vars).
 _PRIVATE_KEYS = ("id", "MOFID_USER_ENV", "MOFID_PASS_ENV", "TIME")
@@ -163,7 +163,7 @@ def main(argv=None) -> int:
     # waits for the broker clock on its own (no timing tricks here).
     procs: list[tuple[str, subprocess.Popen]] = []
     for row, env in plan:
-        cmd = [sys.executable, str(PROJECT_DIR / "main.py"), *row_args(row)]
+        cmd = [sys.executable, str(PROJECT_DIR / "mofid" / "main.py"), *row_args(row)]
         print(f"starting {row['id']} ...")
         procs.append(
             (
