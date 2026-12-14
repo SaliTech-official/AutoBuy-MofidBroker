@@ -5,15 +5,18 @@ the daily price band (سقف/کف قیمت) — and DUMP them so the exact frame
 layout can be pinned against real data. Everything here is READ-ONLY: we
 only SUBscribe, never PUBLISH.
 
-Protocol facts (from the 2026-12 capture): the server is plain NATS 2.11
-(``INFO`` with ``auth_required: true``); the client sends ``CONNECT`` +
-``SUB <topic> <sid>`` lines. A plain ``{"jwt": accessToken2}`` CONNECT gets
-``-ERR 'Authorization Violation'`` live — so the auth shape is NOT plain
-user-JWT (which would also need a signed nonce PONG a browser cannot make).
-``probe_auth`` therefore tries a MATRIX of auth shapes (auth_token / token /
-jwt / user+pass / upgrade-header) with every token from the login response,
-and ``auth-check`` compares the REAL app's captured CONNECT against the
-cached session — match results only, never values.
+Protocol facts: the server is plain NATS 2.11 (``INFO`` with
+``auth_required: true``); the client sends ``CONNECT`` + ``SUB <topic>
+<sid>`` lines. Live matrix results (2026-12): every shape with
+``accessToken2`` → ``-ERR 'Authorization Violation'``; the server closes
+ALL refused connections with WS status 1008 (even without a text -ERR) —
+so silence is NEVER acceptance: a variant counts as accepted only when the
+connection stays alive for the whole listen window.
+
+``probe_auth`` tries a MATRIX of auth shapes (auth_token / token / jwt /
+user+pass / upgrade-header) with every login token; ``auth-check`` compares
+the REAL app's captured CONNECT against the cached session (and locates the
+token's HTTP source in the capture) — match results only, never values.
 
 If a server frame does not follow the standard NATS text framing it is
 preserved as a raw hex/text dump — that dump is the ground truth for the
@@ -23,6 +26,7 @@ parser.
 from __future__ import annotations
 
 import json
+import logging
 import time
 
 # Push hosts seen live (run 2 used npush101, run 3 npush106; INFO lists the
@@ -51,7 +55,7 @@ def nats_parse(buffer: bytes):
     """Parse standard NATS protocol chunks out of `buffer`.
 
     Returns (messages, rest): messages are tuples
-    ("MSG"/"HMSG", subject, payload_bytes) or ("PING"/"-ERR", "", line);
+    ("MSG"/"HMSG", subject, payload_bytes) or ("PING"/"PONG"/"-ERR", "", line);
     `rest` is the unparsed tail (incomplete chunk or unknown framing).
     """
     out = []
@@ -65,11 +69,11 @@ def nats_parse(buffer: bytes):
             continue
         head = line.split()
         verb = head[0].upper()
-        if verb == b"PING":
-            out.append(("PING", "", b""))
+        if verb in (b"PING", b"PONG"):
+            out.append((verb.decode(), "", b""))
             buffer = rest
             continue
-        if verb in (b"PONG", b"+OK", b"INFO"):
+        if verb in (b"+OK", b"INFO"):
             buffer = rest
             continue
         if verb == b"-ERR":
@@ -113,9 +117,19 @@ def _raw_record(leftover: bytes) -> dict:
     }
 
 
+def _is_idle_timeout(exc: Exception) -> bool:
+    """Idle per-recv timeout vs. the connection being closed by the server."""
+    if isinstance(exc, TimeoutError):
+        return True
+    name = type(exc).__name__.lower()
+    return "timeout" in name or "timed out" in str(exc).lower()
+
+
 def _default_ws_factory(url: str, headers=None):
     import websocket  # lazy — websocket-client package
 
+    # expected auth rejections must not spam "ERROR websocket: close 1008"
+    logging.getLogger("websocket").setLevel(logging.CRITICAL)
     kwargs = {"timeout": 1.0}
     if headers:
         kwargs["header"] = [f"{k}: {v}" for k, v in headers.items()]
@@ -125,10 +139,10 @@ def _default_ws_factory(url: str, headers=None):
 def auth_variants(tokens: dict) -> list[tuple[str, dict, dict]]:
     """CONNECT-auth shapes to try, most likely first.
 
-    Returns (name, connect_fields, upgrade_headers). The same token can be
-    accepted as a bearer (``auth_token``) by an auth-callout server even when
-    user-JWT auth (``jwt``) rejects it — live proof: a plain ``{"jwt": ...}``
-    CONNECT gets 'Authorization Violation'.
+    Returns (name, connect_fields, upgrade_headers). Live matrix (2026-12):
+    every shape carrying ``accessToken2`` is refused with -ERR; the same
+    shapes with the REST ``accessToken`` are also refused (silently, close
+    1008) — the real shape is what ``auth-check`` pins.
     """
     t2 = tokens.get("accessToken2") or ""
     at = tokens.get("accessToken") or ""
@@ -173,6 +187,9 @@ def _collect_one(url: str, topics: list[str], fields: dict, headers: dict,
     ws = _open_ws(factory, url, headers)
     frames: list[dict] = []
     rejected = False
+    closed = False
+    closed_why = ""
+    got_pong = False
     try:
         info = ws.recv()
         if isinstance(info, bytes):
@@ -192,8 +209,12 @@ def _collect_one(url: str, topics: list[str], fields: dict, headers: dict,
         while time.time() < deadline:
             try:
                 chunk = ws.recv()
-            except Exception:  # noqa: BLE001 — per-recv timeout; keep polling
-                continue
+            except Exception as e:  # noqa: BLE001 — idle timeout vs. closure
+                if _is_idle_timeout(e):
+                    continue
+                closed = True
+                closed_why = f"{type(e).__name__}: {e}"[:100]
+                break
             if isinstance(chunk, str):
                 chunk = chunk.encode("utf-8")
             buffer += chunk
@@ -202,12 +223,15 @@ def _collect_one(url: str, topics: list[str], fields: dict, headers: dict,
                 if kind == "PING":
                     ws.send("PONG\r\n")
                     continue
+                if kind == "PONG":
+                    got_pong = True  # server liveness — a refused CONNECT gets none
+                    continue
                 frames.append(_frame_record(kind, subject, payload))
                 if kind == "-ERR":
                     rejected = True
             if rejected:
                 break  # auth refused — no point listening further
-        if buffer and not rejected:
+        if buffer and not rejected and not closed:
             frames.append(_raw_record(buffer))
     finally:
         try:
@@ -215,7 +239,8 @@ def _collect_one(url: str, topics: list[str], fields: dict, headers: dict,
         except Exception:  # noqa: BLE001
             pass
     return {"url": url, "topics": topics, "frames": frames,
-            "error": None, "rejected": rejected}
+            "error": None, "rejected": rejected,
+            "closed": closed, "closed_why": closed_why, "pong": got_pong}
 
 
 def collect(isin: str, nats_jwt: str, *, seconds: float = 5.0,
@@ -232,7 +257,8 @@ def collect(isin: str, nats_jwt: str, *, seconds: float = 5.0,
     for url in (urls or PUSH_URLS):
         try:
             out = _collect_one(url, topics, {"jwt": nats_jwt}, {}, seconds, ws_factory)
-            out.pop("rejected", None)
+            for k in ("rejected", "closed", "closed_why", "pong"):
+                out.pop(k, None)
             return out
         except Exception as e:  # noqa: BLE001 — try the next cluster node
             errors.append(f"{url}: {e.__class__.__name__}: {e}")
@@ -243,9 +269,11 @@ def probe_auth(isin: str, tokens: dict, *, seconds: float = 5.0,
                urls=None, ws_factory=None) -> dict:
     """Try every auth shape until one CONNECT is accepted; dump its frames.
 
-    Returns {"accepted": variant_name, "attempts": [...], "url", "dump"}.
-    Raises AsaWsError when every variant gets -ERR (the attempts list says
-    exactly what happened) — an unconfirmed auth is never reported as ok.
+    ACCEPTED is strict: no -ERR AND the connection stayed alive for the whole
+    window (the server closes refused connections with WS 1008 even when no
+    -ERR text arrives — silence is not acceptance). Returns
+    {"accepted": variant_name, "attempts": [...], "url", "dump"}; raises
+    AsaWsError when every variant fails, listing exactly what happened.
     """
     variants = auth_variants(tokens)
     if not variants:
@@ -261,11 +289,17 @@ def probe_auth(isin: str, tokens: dict, *, seconds: float = 5.0,
                 node_errors.append(f"{url}: {e.__class__.__name__}: {e}")
                 break
             rejected = out.pop("rejected", False)
-            attempts.append({
-                "variant": name,
-                "result": "REJECTED (-ERR)" if rejected else f"ok ({len(out['frames'])} frames)",
-            })
-            if not rejected:
+            closed = out.pop("closed", False)
+            closed_why = out.pop("closed_why", "")
+            got_pong = out.pop("pong", False)
+            if rejected:
+                result = "REJECTED (-ERR)"
+            elif closed:
+                result = f"CLOSED ({closed_why or 'connection closed'})"
+            else:
+                result = f"ok ({len(out['frames'])} frames, pong={'yes' if got_pong else 'no'})"
+            attempts.append({"variant": name, "result": result})
+            if result.startswith("ok"):
                 return {"accepted": name, "attempts": attempts, "url": url, "dump": out}
     detail = " | ".join(f"{a['variant']}: {a['result']}" for a in attempts)
     if node_errors:
@@ -277,12 +311,15 @@ def probe_auth(isin: str, tokens: dict, *, seconds: float = 5.0,
 def auth_check(capture_path: str, session: dict) -> dict:
     """Match the captured CONNECT auth fields against cached session tokens.
 
-    Reads an asa_capture ndjson (ws-sent/ws-recv records), pulls the CONNECT
-    payload of the REAL client, and reports which session token (if any) it
-    equals. Booleans and key names only — token values are never returned.
+    Reads an asa_capture ndjson (ws-sent/ws-recv + request/response records),
+    pulls the CONNECT payload(s) of the REAL client, reports which session
+    token (if any) each field equals, and locates the token's HTTP source
+    inside the capture. Booleans and key names only — values are never
+    returned or printed.
     """
     connects, pongs = [], []
     challenge = False
+    http_records = []
     with open(capture_path, encoding="utf-8") as f:
         for line in f:
             try:
@@ -297,6 +334,8 @@ def auth_check(capture_path: str, session: dict) -> dict:
                 pongs.append(payload)
             elif rtype == "ws-recv" and payload.startswith("PING") and len(payload.strip()) > 4:
                 challenge = True  # PING <nonce> — challenge-response auth
+            elif rtype in ("request", "response", "requestfailed"):
+                http_records.append(rec)
 
     report = {
         "capture": capture_path,
@@ -305,6 +344,7 @@ def auth_check(capture_path: str, session: dict) -> dict:
         "connect_keys": [],
         "matches": [],
         "matches_by_prefix": [],
+        "token_source_in_http": [],
         "server_challenge_nonce": challenge,
         "pong_carried_signature": bool(pongs),
         "note": "",
@@ -314,26 +354,30 @@ def auth_check(capture_path: str, session: dict) -> dict:
                           "asa_capture recorder while the push server connects.")
         return report
 
-    raw = connects[0]
-    start = raw.find("{")
-    parsed = None
-    if start >= 0:
-        try:
-            parsed = json.loads(raw[start:])
-        except ValueError:
-            report["connect_truncated"] = True
-            # salvage partial JSON keys for prefix matching
-            parsed = _partial_json_scalars(raw[start:])
-            report["note"] = ("CONNECT frame was truncated in the capture — re-run "
-                              "asa_capture (payload cap raised) for a full compare.")
-    if not parsed:
-        report["note"] = "CONNECT frame had no parseable JSON body."
-        return report
+    fields_all: dict[str, str] = {}
+    for raw in connects:
+        start = raw.find("{")
+        parsed = None
+        if start >= 0:
+            try:
+                parsed = json.loads(raw[start:])
+            except ValueError:
+                report["connect_truncated"] = True
+                parsed = _partial_json_scalars(raw[start:])
+                if not report["note"]:
+                    report["note"] = ("CONNECT frame was truncated in the capture — re-run "
+                                      "asa_capture (payload cap raised) for a full compare.")
+        if not parsed:
+            if not report["note"]:
+                report["note"] = "CONNECT frame had no parseable JSON body."
+            continue
+        report["connect_keys"] = sorted(set(report["connect_keys"])
+                                        | {k for k in parsed if parsed.get(k)})
+        for k, v in parsed.items():
+            if isinstance(v, str) and v and k not in ("name", "lang", "version", "echo"):
+                fields_all.setdefault(k, v)
 
-    report["connect_keys"] = sorted(k for k in parsed if parsed.get(k))
-    fields = {k: v for k, v in parsed.items()
-              if isinstance(v, str) and v and k not in ("name", "lang", "version", "echo")}
-    for ckey, cval in fields.items():
+    for ckey, cval in fields_all.items():
         for skey, sval in (session or {}).items():
             if not isinstance(sval, str) or not sval:
                 continue
@@ -341,6 +385,21 @@ def auth_check(capture_path: str, session: dict) -> dict:
                 report["matches"].append({"connect_key": ckey, "session_key": skey})
             elif report["connect_truncated"] and sval.startswith(cval):
                 report["matches_by_prefix"].append({"connect_key": ckey, "session_key": skey})
+
+    # where did the REAL app get this token? scan HTTP records (never print values)
+    for ckey, cval in fields_all.items():
+        if len(cval) < 12:
+            continue
+        for rec in http_records:
+            haystacks = [str(rec.get("body") or "")]
+            haystacks += [str(v) for v in (rec.get("headers") or {}).values()]
+            if any(cval in h for h in haystacks):
+                report["token_source_in_http"].append({
+                    "connect_key": ckey,
+                    "where": rec.get("type"),
+                    "method": rec.get("method"),
+                    "url": (rec.get("url") or "").split("?")[0],
+                })
     return report
 
 

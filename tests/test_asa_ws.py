@@ -215,3 +215,48 @@ def test_auth_check_no_match_and_missing_connect(tmp_path):
     empty.write_text(_ws_line("ws-recv", "INFO {}\r\n") + "\n", encoding="utf-8")
     rep2 = asa_ws.auth_check(str(empty), {})
     assert rep2["connect_found"] is False and rep2["note"]
+
+
+# ── silence ≠ acceptance (live false positive: jwt-accessToken) ───
+class _ClosedWs(_FakeWs):
+    """INFO first, then the server drops the connection — no -ERR text
+    (exactly what npush101 did live: WS close status 1008)."""
+
+    def recv(self):
+        if self._frames:
+            return self._frames.pop(0)
+        raise ConnectionError("close status: 1008")
+
+
+def test_probe_auth_rejects_silently_closed_connection():
+    """Regression: a CONNECT the server refuses with a bare 1008 close must
+    NEVER count as accepted."""
+    with pytest.raises(asa_ws.AsaWsError, match="No auth variant accepted") as ei:
+        asa_ws.probe_auth("IRO1NOVN0001", {"accessToken2": "T2"}, seconds=0.05,
+                          urls=["wss://fake/"],
+                          ws_factory=lambda url: _ClosedWs([b"INFO {}\r\n"]))
+    msg = str(ei.value)
+    assert "CLOSED" in msg and "close status: 1008" in msg
+    assert "ok (" not in msg  # nothing was accepted
+
+
+def test_nats_parse_emits_pongs_for_liveness():
+    msgs, rest = asa_ws.nats_parse(b"PONG\r\n+OK\r\nINFO {}\r\n")
+    assert [m[0] for m in msgs] == ["PONG"] and rest == b""
+
+
+def test_auth_check_finds_http_source_of_connect_token(tmp_path):
+    """Where did the real app get its push token? — the scan reports the
+    endpoint identity only, never the value."""
+    cap = tmp_path / "asa-network.ndjson"
+    cap.write_text(
+        _ws_line("ws-sent", 'CONNECT {"protocol":1,"auth_token":"SECRETTOKEN123"}\r\n') + "\n"
+        + json.dumps({"type": "response", "method": "POST",
+                      "url": "https://tseonlineapi.agah.com/api/v1/users/authenticate?x=1",
+                      "body": '{"pushToken":"SECRETTOKEN123"}'}) + "\n",
+        encoding="utf-8")
+    rep = asa_ws.auth_check(str(cap), {})
+    assert rep["token_source_in_http"] == [{
+        "connect_key": "auth_token", "where": "response", "method": "POST",
+        "url": "https://tseonlineapi.agah.com/api/v1/users/authenticate"}]
+    assert "SECRETTOKEN123" not in json.dumps(rep)
