@@ -208,6 +208,9 @@ own token cache, own log) — the same as separate terminals, just automated.
 Nothing about the per-account timing or the broker's 300 ms submit gate
 changes. See the docstring of `run_many.py` for the row format.
 
+Full walkthrough — config format, credentials, launch day, troubleshooting:
+[docs/run-many_FA.md](docs/run-many_FA.md) (Persian).
+
 ---
 
 ## Workflow
