@@ -391,3 +391,12 @@ def test_band_rest_probe_prints_status_and_body(monkeypatch, capsys):
     assert rc == 0
     assert "status: 200" in out and "maxPrice" in out
     assert "GetInstrumentInfo?isin=IRO1NOVN0001" in out
+
+
+def test_push_nats_reads_pusher_endpoint():
+    """GET /api/v1/pusher/nats — the push credentials endpoint (READ-ONLY)."""
+    body = json.dumps({"isSuccess": True, "errorCode": -1,
+                       "data": {"privateKey": "SECRET-SEED", "token": "eyJh.b.c"}})
+    c = make_client({("GET", "/api/v1/pusher/nats"): (200, body)})
+    data = c.push_nats()
+    assert data == {"privateKey": "SECRET-SEED", "token": "eyJh.b.c"}

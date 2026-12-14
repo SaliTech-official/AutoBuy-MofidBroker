@@ -25,6 +25,7 @@ parser.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -184,7 +185,7 @@ def _open_ws(ws_factory, url: str, headers: dict):
 
 
 def _collect_one(url: str, topics: list[str], fields: dict, headers: dict,
-                 seconds: float, ws_factory) -> dict:
+                 seconds: float, ws_factory, signer=None) -> dict:
     factory = ws_factory or _default_ws_factory
     ws = _open_ws(factory, url, headers)
     frames: list[dict] = []
@@ -198,6 +199,8 @@ def _collect_one(url: str, topics: list[str], fields: dict, headers: dict,
             info = info.decode("utf-8", "replace")
         if not str(info).startswith("INFO"):
             frames.append({"kind": "pre-info", "subject": "", "text": str(info)[:500], "hex": ""})
+        if signer is not None:
+            fields = signer(str(info))  # sign the INFO nonce — nkey auth
         connect = {"verbose": False, "pedantic": False, "protocol": 1,
                    "no_responders": True}
         connect.update(fields)
@@ -620,6 +623,222 @@ def _partial_json_scalars(text: str) -> dict:
     for m in re.finditer(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"([^"]*)', text):
         out[m.group(1)] = m.group(2)
     return out
+
+
+# ── pusher/nats credentials (GET /api/v1/pusher/nats) ─────────────
+def _info_nonce(info_text: str) -> str:
+    """The challenge nonce from a server INFO line ('INFO {...}')."""
+    start = info_text.find("{")
+    if start < 0:
+        return ""
+    try:
+        data = json.loads(info_text[start:])
+    except ValueError:
+        return ""
+    return str(data.get("nonce") or "")
+
+
+def _jwt_shaped(value: str) -> bool:
+    parts = value.split(".")
+    return len(parts) == 3 and all(parts) and value.startswith("ey")
+
+
+def _b32decode(text: str) -> bytes:
+    pad = "=" * (-len(text) % 8)
+    return base64.b32decode(text.upper() + pad)
+
+
+def _seed_candidates(value: str) -> list[bytes]:
+    """Bytes that could be an Ed25519 private seed, from a field value."""
+    out: list[bytes] = []
+    raw = (value or "").strip()
+    if not raw:
+        return out
+    if raw[0] == "S" and len(raw) >= 50:  # NATS seed string
+        try:
+            data = _b32decode(raw)
+            if len(data) >= 34:
+                out.append(data[2:34])
+                out.append(data[1:33])
+        except Exception:  # noqa: BLE001
+            pass
+    if len(raw) in (64, 128) and all(c in "0123456789abcdefABCDEF" for c in raw):
+        out.append(bytes.fromhex(raw)[:32])
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            pad = "=" * (-len(raw) % 4)
+            data = decoder(raw + pad)
+            if len(data) in (32, 64):
+                out.append(data[:32])
+        except Exception:  # noqa: BLE001
+            continue
+    return list(dict.fromkeys(out))  # b64/urlsafe overlap — dedupe, keep order
+
+
+def _nkey_pub_candidates(nkey: str) -> list[bytes]:
+    try:
+        data = _b32decode((nkey or "").strip())
+    except Exception:  # noqa: BLE001
+        return []
+    if len(data) < 34:
+        return []
+    return [data[2:34], data[1:33], data[0:32]]
+
+
+def _creds_blocks(text: str) -> dict:
+    """JWT / SEED blocks from a NATS .creds-style blob."""
+    out = {}
+    m = re.search(r"-+BEGIN [A-Z ]*?JWT-+\s*([A-Za-z0-9._=-]+?)\s*-+END", text)
+    if m:
+        out["jwt"] = m.group(1)
+    m = re.search(r"-+BEGIN [A-Z ]*?SEED-+\s*([A-Za-z0-9]+?)\s*-+END", text)
+    if m:
+        out["seed"] = m.group(1)
+    return out
+
+
+def _validated_seed(cands: list[bytes], jwt, nkey) -> bytes | None:
+    """The candidate whose public key matches the nkey / JWT claim (if any)."""
+    check: list[str] = []
+    if nkey:
+        check.append(nkey)
+    if jwt:
+        try:
+            payload = jwt.split(".")[1]
+            payload += "=" * (-len(payload) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(payload))
+            for v in claims.values():
+                if isinstance(v, str) and v[:1] == "U" and 50 <= len(v) <= 60:
+                    check.append(v)
+        except Exception:  # noqa: BLE001 — claim parse is best-effort
+            pass
+    if not check:
+        return None
+    try:
+        from nacl.signing import SigningKey
+    except ImportError:
+        return None
+    for cand in cands:
+        try:
+            pub = SigningKey(cand).verify_key.encode()
+        except Exception:  # noqa: BLE001
+            continue
+        for nk in check:
+            if pub in _nkey_pub_candidates(nk):
+                return cand
+    return None
+
+
+def extract_pusher_creds(data) -> dict:
+    """Tolerant extraction of push-auth material from the pusher/nats payload.
+
+    Candidates are recognized by FORM (JWT-shaped strings, NATS 'U…'/'S…'
+    keys, .creds blobs, raw base64/hex seeds under private-ish names) since
+    the exact payload shape is discovered live. Returns
+    {"jwt","nkey","seed": bytes|None, "seed_unverified", "shape": [...]} —
+    `shape` lists names/lengths/kinds ONLY and is safe to print; the values
+    never leave this function."""
+    found_jwt = found_nkey = None
+    seed_cands: list[bytes] = []
+    shape: list[dict] = []
+
+    def walk(obj, path=""):
+        nonlocal found_jwt, found_nkey
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                walk(v, f"{path}.{k}" if path else str(k))
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj[:10]):
+                walk(v, f"{path}[{i}]")
+        elif isinstance(obj, str) and obj:
+            kind = "text"
+            if "BEGIN" in obj and ("SEED" in obj or "JWT" in obj):
+                kind = "creds-blob"
+                blocks = _creds_blocks(obj)
+                if blocks.get("jwt") and not found_jwt:
+                    found_jwt = blocks["jwt"]
+                if blocks.get("seed"):
+                    seed_cands.extend(_seed_candidates(blocks["seed"]))
+            elif _jwt_shaped(obj):
+                kind = "jwt"
+                if not found_jwt and "refresh" not in path.lower():
+                    found_jwt = obj
+            elif obj[:1] == "U" and 50 <= len(obj) <= 60:
+                kind = "nkey"
+                found_nkey = found_nkey or obj
+            elif obj[:1] == "S" and 50 <= len(obj) <= 60:
+                kind = "nkey-seed"
+                seed_cands.extend(_seed_candidates(obj))
+            elif re.search(r"private|seed", path, re.I):
+                cands = _seed_candidates(obj)
+                if cands:
+                    kind = f"seed-bytes({len(cands)} cand)"
+                    seed_cands.extend(cands)
+            shape.append({"path": path, "len": len(obj), "kind": kind})
+
+    walk(data)
+
+    seed = None
+    seed_unverified = True
+    if seed_cands:
+        validated = _validated_seed(seed_cands, found_jwt, found_nkey)
+        if validated:
+            seed, seed_unverified = validated, False
+        else:
+            seed = seed_cands[0]
+    return {"jwt": found_jwt, "nkey": found_nkey, "seed": seed,
+            "seed_unverified": seed_unverified, "shape": shape}
+
+
+def collect_signed(isin: str, creds: dict, *, seconds: float = 5.0,
+                   urls=None, ws_factory=None) -> dict:
+    """Dump the symbol's market frames over a REAL signed push connection.
+
+    Signs the server INFO nonce with the pusher's Ed25519 private key and
+    CONNECTs with {jwt, nkey, sig} — the exact shape the AsaTrader app uses
+    (the missing sig is why every unsigned variant got 'Authorization
+    Violation')."""
+    seed = creds.get("seed")
+    jwt = creds.get("jwt")
+    if not seed or not jwt:
+        raise AsaWsError("pusher/nats gave no usable jwt/privateKey — "
+                         "see the shape report above.")
+    try:
+        from nacl.signing import SigningKey
+    except ImportError as e:
+        raise AsaWsError(
+            "PyNaCl is required for push auth — run: pip install -r requirements.txt") from e
+    sk = SigningKey(seed)
+    nkey = creds.get("nkey") or ""
+
+    def signer(info_text: str) -> dict:
+        nonce = _info_nonce(info_text)
+        if not nonce:
+            raise AsaWsError("Server INFO carried no nonce to sign.")
+        sig = base64.urlsafe_b64encode(
+            sk.sign(nonce.encode("utf-8")).signature).decode().rstrip("=")
+        fields = {"jwt": jwt, "sig": sig}
+        if nkey:
+            fields["nkey"] = nkey
+        return fields
+
+    topics = [t.format(isin=isin) for t in TOPIC_TEMPLATES]
+    errors: list[str] = []
+    for url in (urls or PUSH_URLS):
+        try:
+            out = _collect_one(url, topics, {}, {}, seconds, ws_factory, signer=signer)
+        except Exception as e:  # noqa: BLE001 — try the next cluster node
+            errors.append(f"{url}: {type(e).__name__}: {e}")
+            continue
+        if out.pop("rejected", False):
+            err_text = next((f["text"] for f in out["frames"] if f["kind"] == "-ERR"), "")
+            raise AsaWsError(f"Signed CONNECT refused: {err_text or '-ERR'}")
+        for k in ("closed", "closed_why", "pong"):
+            out.pop(k, None)
+        out["auth"] = {"jwt": True, "nkey": bool(nkey),
+                       "seed_unverified": bool(creds.get("seed_unverified"))}
+        return out
+    raise AsaWsError("All push servers failed — " + " | ".join(errors))
 
 
 # ── live capture (one command, no placeholders) ───────────────────
