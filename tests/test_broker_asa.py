@@ -214,3 +214,190 @@ def test_login_saves_session_and_forces_authed_navigation(tmp_path, monkeypatch)
     # the forced navigation gives an already-logged-in profile a chance to
     # expose its token headers
     assert any("/auth/" in u for u in page.navigations)
+
+
+# ── login: the push token (accessToken2) must survive ─────────────
+class _ClearingCtx:
+    def __init__(self, page):
+        self.pages = [page]
+        self.cleared = 0
+
+    def clear_cookies(self):
+        self.cleared += 1
+
+    def close(self):
+        pass
+
+
+class _FakeResp:
+    def __init__(self, url, data):
+        self.url = url
+        self._data = data
+
+    def json(self):
+        return {"data": self._data}
+
+
+class _FakeReq:
+    def __init__(self, url, headers):
+        self.url = url
+        self.headers = headers
+
+
+_AUTH_URL = "https://tseonlineapi.agah.com/api/v1/users/authenticate"
+_AUTHED_HEADERS = {"authorization": "Bearer TOK123", "useridentifier": "UID456"}
+
+
+class _FlowPage:
+    """Scripted page with PERSISTENT handlers. Probe events fire first; login
+    events fire only on wait_for_url/wait_for_timeout (i.e. after the old
+    session was cleared and the operator logs in by hand)."""
+
+    def __init__(self, probe_events, login_events):
+        self._handlers = []
+        self.probe = list(probe_events)
+        self.loginq = list(login_events)
+        self.navigations = []
+        self.evaluated = []
+
+    def on(self, event, cb):
+        self._handlers.append((event, cb))
+
+    def _pump(self, allow_login):
+        # probe events model the silent session-restore: they only exist
+        # before the post-clear reload (2nd goto). Login events fire only
+        # after that reload, and only while waiting (not on navigation).
+        if len(self.navigations) < 2 and self.probe:
+            kind, obj = self.probe.pop(0)
+        elif allow_login and len(self.navigations) >= 2 and self.loginq:
+            kind, obj = self.loginq.pop(0)
+        else:
+            return
+        for event, cb in self._handlers:
+            if event == kind:
+                cb(obj)
+
+    def goto(self, url, **_k):
+        self.navigations.append(url)
+        self._pump(allow_login=False)
+
+    def wait_for_url(self, *_a, **_k):
+        self._pump(allow_login=True)
+
+    def wait_for_timeout(self, _ms):
+        self._pump(allow_login=True)
+
+    def evaluate(self, script, arg=None):
+        self.evaluated.append(arg)
+
+    def locator(self, _sel):
+        raise AssertionError("no credential fill expected when AGAH_USER is unset")
+
+
+class _FakePW:
+    def __init__(self, context):
+        self.chromium = self
+        self._ctx = context
+
+    def launch_persistent_context(self, **_k):
+        return self._ctx
+
+
+class _FakePWCM:
+    def __init__(self, context):
+        self._pw = _FakePW(context)
+
+    def __enter__(self):
+        return self._pw
+
+    def __exit__(self, *_a):
+        return False
+
+
+def _patch_playwright(monkeypatch, page):
+    ctx = _ClearingCtx(page)
+    monkeypatch.setattr(
+        "playwright.sync_api.sync_playwright", lambda: _FakePWCM(ctx)
+    )
+    monkeypatch.setattr(broker_asa, "_TOKEN2_GRACE_S", 0.05)
+    monkeypatch.delenv("AGAH_USER", raising=False)
+    monkeypatch.delenv("AGAH_PASS", raising=False)
+    return ctx
+
+
+def test_clear_browser_session_clears_cookies_and_storages():
+    class _Ctx:
+        cleared = 0
+
+        def clear_cookies(self):
+            self.cleared += 1
+
+    class _Page:
+        def __init__(self):
+            self.args = []
+
+        def evaluate(self, _script, arg=None):
+            self.args.append(arg)
+
+    ctx, page = _Ctx(), _Page()
+    broker_asa._clear_browser_session(ctx, page)
+    assert ctx.cleared == 1
+    assert page.args == ["localStorage", "sessionStorage"]
+
+
+def test_login_reuses_injected_found_so_probe_tokens_survive(tmp_path):
+    """login_interactive probes first — tokens captured during the probe must
+    reach the saved session (a fresh watcher would miss them)."""
+    page = _FlowPage([], [])
+    found = {"accessToken": "AT", "accessToken2": "NJ", "userIdentifier": "U"}
+    session = broker_asa.login(page, session_path=str(tmp_path / "t.json"), found=found)
+    assert session["accessToken2"] == "NJ"
+
+
+def test_login_interactive_clears_when_restore_has_no_push_token(tmp_path, monkeypatch):
+    """The bug: a restored (auto-login) profile yields tokens from request
+    headers only — no accessToken2. login_interactive must clear that session
+    and wait for a real credential login carrying the push token."""
+    page = _FlowPage(
+        probe_events=[("request", _FakeReq("https://tseonlineapi.agah.com/api/v1/portfolio", _AUTHED_HEADERS))],
+        login_events=[("response", _FakeResp(_AUTH_URL, {
+            "accessToken": "AT", "accessToken2": "NJ",
+            "refreshToken": "RT", "userIdentifier": "U2"}))],
+    )
+    ctx = _patch_playwright(monkeypatch, page)
+    path = str(tmp_path / "asa-token.json")
+    session = broker_asa.login_interactive(session_path=path)
+    assert ctx.cleared == 1                       # old session wiped
+    assert session["accessToken2"] == "NJ"        # from the real login
+    assert asa_api.load_session(path)["accessToken2"] == "NJ"
+    assert sum(1 for u in page.navigations if "login" in u) == 2  # reloaded after clear
+
+
+def test_login_interactive_fast_path_keeps_restore_with_push_token(tmp_path, monkeypatch):
+    """If the restore DOES carry accessToken2, nothing is cleared and the
+    session is cached as-is."""
+    page = _FlowPage(
+        probe_events=[("response", _FakeResp(_AUTH_URL, {
+            "accessToken": "AT", "accessToken2": "NJ",
+            "refreshToken": "RT", "userIdentifier": "U"}))],
+        login_events=[],
+    )
+    ctx = _patch_playwright(monkeypatch, page)
+    session = broker_asa.login_interactive(session_path=str(tmp_path / "t.json"))
+    assert ctx.cleared == 0
+    assert session["accessToken2"] == "NJ"
+
+
+def test_login_interactive_fresh_flag_clears_even_with_push_token(tmp_path, monkeypatch):
+    page = _FlowPage(
+        probe_events=[("response", _FakeResp(_AUTH_URL, {
+            "accessToken": "AT", "accessToken2": "NJ",
+            "refreshToken": "RT", "userIdentifier": "U"}))],
+        login_events=[("response", _FakeResp(_AUTH_URL, {
+            "accessToken": "AT3", "accessToken2": "NJ3",
+            "refreshToken": "RT3", "userIdentifier": "U3"}))],
+    )
+    ctx = _patch_playwright(monkeypatch, page)
+    session = broker_asa.login_interactive(session_path=str(tmp_path / "t.json"), fresh=True)
+    assert ctx.cleared == 1
+    assert session["accessToken2"] == "NJ3"       # the post-clear login's token

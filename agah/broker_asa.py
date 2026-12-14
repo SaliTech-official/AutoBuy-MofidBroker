@@ -75,12 +75,35 @@ def _fill_first(page, selectors, value: str) -> bool:
     return False
 
 
-def login(page, session_path: str = asa_api.SESSION_FILE) -> dict:
+def _clear_browser_session(context, page) -> None:
+    """Make AsaTrader forget this browser profile: cookies + web storage.
+
+    A profile that is still logged in restores its session silently, and that
+    restore never carries accessToken2 (the push JWT needed for the
+    mdpThreshold price band) — only a real credential login does. Clearing
+    forces the login form back."""
+    try:
+        context.clear_cookies()
+    except Exception:  # noqa: BLE001 — clearing is best-effort
+        pass
+    for storage in ("localStorage", "sessionStorage"):
+        try:
+            page.evaluate("s => { try { window[s].clear(); } catch (e) {} }", storage)
+        except Exception:  # noqa: BLE001 — page may be mid-navigation
+            pass
+
+
+def login(page, session_path: str = asa_api.SESSION_FILE, found: dict | None = None) -> dict:
     """Fill optional AGAH_USER/AGAH_PASS, wait for the operator to finish
-    login (captcha/SMS), then capture and cache the session tokens."""
+    login (captcha/SMS), then capture and cache the session tokens.
+
+    `found` lets a caller reuse a harvester registered earlier (login_interactive
+    probes the restored session first) — the authenticate response may already
+    have fired, and a fresh watcher would miss it."""
     # Register the harvester BEFORE any waiting: the authenticate response
     # fires while wait_for_url is inside Playwright and would be missed.
-    found = asa_api.watch_session(page)
+    if found is None:
+        found = asa_api.watch_session(page)
     user = os.environ.get("AGAH_USER", "").strip()
     password = os.environ.get("AGAH_PASS", "").strip()
     if user and password:
@@ -103,9 +126,20 @@ def login(page, session_path: str = asa_api.SESSION_FILE) -> dict:
     return session
 
 
-def login_interactive(session_path: str = asa_api.SESSION_FILE) -> dict:
+# Push-token (accessToken2) may lag the header fallback slightly before we
+# conclude the silent restore is token2-less. Tests shrink this to ~0.
+_TOKEN2_GRACE_S = 3.0
+
+
+def login_interactive(session_path: str = asa_api.SESSION_FILE, fresh: bool = False) -> dict:
     """Launch a persistent AsaTrader Chrome (chrome-profiles/asa), let the
-    operator log in once, cache tokens, close. Later runs need no browser."""
+    operator log in once, cache tokens, close. Later runs need no browser.
+
+    A profile that is still logged in restores its session silently — and that
+    restore never carries accessToken2 (only a real credential login does).
+    So: probe the restored session briefly; if the push token is missing (or
+    fresh=True), clear the session so the login form appears and a real login
+    happens."""
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
@@ -115,9 +149,28 @@ def login_interactive(session_path: str = asa_api.SESSION_FILE) -> dict:
             viewport=None,
         )
         page = context.pages[0] if context.pages else context.new_page()
+        found = asa_api.watch_session(page)  # BEFORE goto — the SPA's restore/authenticate fires on load
         try:
             page.goto(asa_api.WEB_ORIGIN + "/login", wait_until="domcontentloaded")
-            return login(page, session_path=session_path)
+            if fresh:
+                _clear_browser_session(context, page)
+                page.goto(asa_api.WEB_ORIGIN + "/login", wait_until="domcontentloaded")
+            else:
+                try:
+                    asa_api.wait_session(found, page, timeout=8.0)
+                except asa_api.AsaApiError:
+                    pass
+                deadline = time.time() + _TOKEN2_GRACE_S
+                while time.time() < deadline and not found.get("accessToken2"):
+                    page.wait_for_timeout(250)
+                if not found.get("accessToken2"):
+                    logger.info(
+                        "Restored session has no push token (accessToken2) — "
+                        "clearing it so you can log in again by hand."
+                    )
+                    _clear_browser_session(context, page)
+                    page.goto(asa_api.WEB_ORIGIN + "/login", wait_until="domcontentloaded")
+            return login(page, session_path=session_path, found=found)
         finally:
             try:
                 context.close()
