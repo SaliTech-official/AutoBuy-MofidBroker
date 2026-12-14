@@ -330,3 +330,22 @@ def test_portfolio_symbols_handles_bare_list_response():
     body = json.dumps(_PORTFOLIO_ROWS, ensure_ascii=False)
     c = make_client({("GET", "/api/v1/portfolio"): (200, body)})
     assert c.portfolio_symbols()["ونوین"] == "IRO1NOVN0001"
+
+
+def test_session_captures_accessToken2_push_token():
+    """accessToken2 (the NATS push JWT) must land in the session cache —
+    without it the price-band (mdpThreshold) reads cannot authenticate."""
+
+    class _Resp:
+        url = "https://tseonlineapi.agah.com/api/v1/users/authenticate"
+
+        def json(self):
+            return {"isSuccess": True, "errorCode": -1,
+                    "data": {"accessToken": "AT", "accessToken2": "NATS-JWT",
+                             "refreshToken": "RT", "userIdentifier": "UID"}}
+
+    s = asa_api.extract_asa_session(_FakePage(resp=_Resp()), timeout=1.0)
+    assert s["accessToken2"] == "NATS-JWT"
+    # absent accessToken2 must NOT create a bogus key
+    s2 = asa_api.extract_asa_session(_FakePage(resp=_FakeResp()), timeout=1.0)
+    assert "accessToken2" not in s2
