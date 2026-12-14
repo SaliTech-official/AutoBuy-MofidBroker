@@ -183,7 +183,7 @@ class TrafficRecorder:
             try:
                 ct = rec["content_type"]
                 if "json" in ct or "text/plain" in ct or "text/html" in ct:
-                    rec["body"] = _truncate(response.text())
+                    rec["body"] = _truncate(_redact_body(response.text()))
             except Exception as e:
                 rec["body_error"] = str(e)
             self.records.append(rec)
@@ -322,6 +322,7 @@ class SafeSubmitGate:
             try:
                 headers = {k: _redact_value(k, v) for k, v in req.headers.items()}
                 body = req.post_data
+                red = _truncate(_redact_body(body))
                 self.captured.append(
                     {
                         "ts": datetime.now().isoformat(timespec="milliseconds"),
@@ -329,10 +330,12 @@ class SafeSubmitGate:
                         "url": req.url,
                         "method": req.method,
                         "headers": headers,
-                        "body": _truncate(_redact_body(body)),
+                        "body": red,
                     }
                 )
-                print(f"🚧 GATE: captured + aborted {req.method} {req.url}", flush=True)
+                preview = (red or "")[:200]
+                print(f"🚧 GATE: captured + aborted {req.method} {req.url}"
+                      + (f"\n     body: {preview}" if preview else ""), flush=True)
             except Exception as e:
                 self.captured.append({"error": str(e), "ts": datetime.now().isoformat()})
             finally:
@@ -357,9 +360,11 @@ class SafeSubmitGate:
                 if "body" in entry:
                     entry["body"] = _truncate(_redact_body(entry.get("body")))
                 self.in_page.append(entry)
+                preview = (entry.get("body") or "")[:200]
                 print(
                     f"🚧 GATE: in-page swallowed {entry.get('via', '?')} "
-                    f"{entry.get('method', '')} {entry.get('url', '')}",
+                    f"{entry.get('method', '')} {entry.get('url', '')}"
+                    + (f"\n     body: {preview}" if preview else ""),
                     flush=True,
                 )
         except Exception:
@@ -585,7 +590,7 @@ def records_from_har(har_path) -> list[dict]:
                 "url": url,
                 "status": resp.get("status", 0),
                 "content_type": mime,
-                "body": _truncate(body) if body and ("json" in mime or "text" in mime) else None,
+                "body": _truncate(_redact_body(body)) if body and ("json" in mime or "text" in mime) else None,
             }
         )
     return records
@@ -749,7 +754,8 @@ def main(argv=None):
         )
         gate.arm()
         print(
-            "\nSTEP 3 — Gate ARMED (3 layers). Now click BUY in the browser.\n"
+            "\nSTEP 3 — Gate ARMED (3 layers). Now click BUY in the browser "
+            "(one click is enough).\n"
             "      Watch for '🚧 GATE: captured + aborted ...' lines here — that\n"
             "      line IS the order request we wanted (it never left the browser).\n"
             "      Optionally also open the Orders / Portfolio pages (reads are\n"
@@ -757,6 +763,17 @@ def main(argv=None):
             flush=True,
         )
         input("      Press Enter here when you are done browsing ... ")
+
+        # ── Flush queued Playwright events before reading the logs ──
+        # The sync API dispatches page events only during Playwright calls;
+        # everything that happened while we sat on input() (the whole gated
+        # window!) arrives on the next call. Without this flush, the dumps
+        # below would miss the buy-click captures entirely.
+        try:
+            page.wait_for_timeout(400)
+            page.wait_for_timeout(400)
+        except Exception:
+            pass
 
         # ── Dump everything ──
         recorder.dump(ndjson_path)
