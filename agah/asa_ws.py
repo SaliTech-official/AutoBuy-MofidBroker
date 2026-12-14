@@ -309,18 +309,46 @@ def probe_auth(isin: str, tokens: dict, *, seconds: float = 5.0,
 
 
 # ── auth-check: compare the real app's CONNECT with the session ───
+def _payload_text(payload) -> str:
+    """WS payloads may be stored as Python bytes-literals (b'...') — decode
+    those so CONNECT detection works even for binary WS frames."""
+    if isinstance(payload, str) and payload[:2] in ("b'", 'b"'):
+        try:
+            import ast
+
+            raw = ast.literal_eval(payload)
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 — not a bytes literal after all
+            pass
+    return payload if isinstance(payload, str) else str(payload or "")
+
+
+def _payload_kind(text: str) -> str:
+    """First protocol word of a frame — safe to report (never data values)."""
+    words = text.lstrip().split()
+    if not words:
+        return "empty"
+    first = words[0].upper()
+    known = ("CONNECT", "SUB", "MSG", "HMSG", "PING", "PONG", "INFO", "-ERR", "+OK")
+    return first if first in known else "other"
+
+
 def auth_check(capture_path: str, session: dict) -> dict:
     """Match the captured CONNECT auth fields against cached session tokens.
 
     Reads an asa_capture ndjson (ws-sent/ws-recv + request/response records),
     pulls the CONNECT payload(s) of the REAL client, reports which session
     token (if any) each field equals, and locates the token's HTTP source
-    inside the capture. Booleans and key names only — values are never
-    returned or printed.
+    inside the capture. Also self-diagnoses what the recording actually saw
+    (ws_events) so "no CONNECT" can be told apart from "no push stream at
+    all". Booleans and key names only — values are never returned or printed.
     """
     connects, pongs = [], []
     challenge = False
     http_records = []
+    ws_stats: dict = {"open": 0, "sent": 0, "recv": 0, "urls": [],
+                      "sent_kinds": {}, "recv_kinds": {}}
     with open(capture_path, encoding="utf-8") as f:
         for line in f:
             try:
@@ -328,14 +356,27 @@ def auth_check(capture_path: str, session: dict) -> dict:
             except ValueError:
                 continue
             rtype = rec.get("type", "")
-            payload = rec.get("payload") or ""
-            if rtype == "ws-sent" and payload.lstrip().startswith("CONNECT"):
-                connects.append(payload)
-            elif rtype == "ws-sent" and payload.startswith("PONG") and len(payload.strip()) > 4:
-                pongs.append(payload)
-            elif rtype == "ws-recv" and payload.startswith("PING") and len(payload.strip()) > 4:
-                challenge = True  # PING <nonce> — challenge-response auth
-            elif rtype in ("request", "response", "requestfailed"):
+            if rtype == "ws-open":
+                ws_stats["open"] += 1
+                u = rec.get("url") or ""
+                if u and u not in ws_stats["urls"]:
+                    ws_stats["urls"].append(u)
+                continue
+            if rtype in ("ws-sent", "ws-recv"):
+                direction = "sent" if rtype == "ws-sent" else "recv"
+                ws_stats[direction] += 1
+                text = _payload_text(rec.get("payload") or "")
+                kind = _payload_kind(text)
+                bucket = ws_stats[f"{direction}_kinds"]
+                bucket[kind] = bucket.get(kind, 0) + 1
+                if direction == "sent" and text.lstrip().startswith("CONNECT"):
+                    connects.append(text)
+                elif direction == "sent" and text.startswith("PONG") and len(text.strip()) > 4:
+                    pongs.append(text)
+                elif direction == "recv" and text.startswith("PING") and len(text.strip()) > 4:
+                    challenge = True  # PING <nonce> — challenge-response auth
+                continue
+            if rtype in ("request", "response", "requestfailed"):
                 http_records.append(rec)
 
     report = {
@@ -348,11 +389,19 @@ def auth_check(capture_path: str, session: dict) -> dict:
         "token_source_in_http": [],
         "server_challenge_nonce": challenge,
         "pong_carried_signature": bool(pongs),
+        "ws_events": ws_stats,
         "note": "",
     }
     if not connects:
-        report["note"] = ("No CONNECT frame in the capture — open the site with the "
-                          "asa_capture recorder while the push server connects.")
+        if ws_stats["open"] == 0:
+            report["note"] = ("No WebSocket was created in this recording — the push client "
+                              "did not start at all. Keep the watchlist (دیده‌بان) open with a "
+                              "symbol selected; the push stream may only run during market "
+                              "hours — retry 08:30–08:40 on a trading day.")
+        else:
+            report["note"] = (f"WebSocket connected ({', '.join(ws_stats['urls']) or '?'}) but no "
+                              "text CONNECT frame was captured — see ws_events kinds "
+                              "(binary framing, or the frame preceded the recorder).")
         return report
 
     fields_all: dict[str, str] = {}
@@ -431,22 +480,28 @@ def capture_live(seconds: float = 30.0, out_dir: str = "artifacts",
     out_path = os.path.join(
         out_dir, f"asa-network-{time.strftime('%Y%m%d-%H%M%S')}.ndjson")
     recorder = asa_capture.TrafficRecorder()
-    with sync_playwright() as pw:
-        context = pw.chromium.launch_persistent_context(
-            user_data_dir="chrome-profiles/asa", headless=False, viewport=None)
-        page = context.pages[0] if context.pages else context.new_page()
-        try:
-            recorder.attach(page)  # BEFORE goto — the CONNECT fires on load
-            page.goto(url, wait_until="domcontentloaded")
-            end = time.time() + seconds
-            while time.time() < end:
-                page.wait_for_timeout(250)  # pump the sync-API dispatcher
-        finally:
+    try:
+        with sync_playwright() as pw:
+            context = pw.chromium.launch_persistent_context(
+                user_data_dir="chrome-profiles/asa", headless=False, viewport=None)
+            page = context.pages[0] if context.pages else context.new_page()
             try:
-                context.close()
-            except Exception:  # noqa: BLE001 — window may already be closed
-                pass
-    recorder.dump(out_path)
+                recorder.attach(page)  # BEFORE goto — the CONNECT fires on load
+                try:  # context-level too: catches worker-scoped sockets (dedup by id)
+                    context.on("websocket", recorder._on_websocket)
+                except Exception:  # noqa: BLE001 — older Playwright
+                    pass
+                page.goto(url, wait_until="domcontentloaded")
+                end = time.time() + seconds
+                while time.time() < end:
+                    page.wait_for_timeout(250)  # pump the sync-API dispatcher
+            finally:
+                try:
+                    context.close()
+                except Exception:  # noqa: BLE001 — window may already be closed
+                    pass
+    finally:
+        recorder.dump(out_path)  # even on Ctrl+C — nothing is lost
     return out_path
 
 
@@ -518,7 +573,8 @@ def main(argv=None) -> int:
             print("VERDICT: the CONNECT token matches NONE of the session tokens —")
             print("see token_source_in_http for the endpoint that issued it.")
         else:
-            print("VERDICT: no CONNECT frame was recorded — did the page load the push stream?")
+            print("VERDICT: no CONNECT frame was recorded.")
+            print(report["note"])
         return 0
 
     if not args.isin:

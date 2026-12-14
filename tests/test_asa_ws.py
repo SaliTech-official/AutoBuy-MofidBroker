@@ -324,3 +324,33 @@ def test_capture_live_writes_ndjson(tmp_path, monkeypatch):
         assert f.read() == ""  # fake page produced no traffic — file exists, empty
     rep = asa_ws.auth_check(path, {})
     assert rep["connect_found"] is False and rep["note"]
+
+
+# ── self-diagnosis: what did the recording actually see? ──────────
+def test_auth_check_decodes_bytes_payloads_and_counts_ws_events(tmp_path):
+    """Binary WS frames are stored as Python bytes-literals — CONNECT must
+    still be found, and ws_events must describe everything that was seen."""
+    connect_bytes_literal = repr(b'CONNECT {"protocol":1,"auth_token":"BYTESSECRET"}\r\n')
+    lines = [
+        _ws_line("ws-open", ""),
+        _ws_line("ws-sent", connect_bytes_literal),
+        _ws_line("ws-sent", repr(b"PING\r\n")),
+        _ws_line("ws-recv", repr(b"\x00\x00.3,IRO1NOVN0001,1;24")),
+    ]
+    cap = tmp_path / "asa-network.ndjson"
+    cap.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rep = asa_ws.auth_check(str(cap), {"accessToken2": "BYTESSECRET"})
+    assert rep["ws_events"]["open"] == 1
+    assert rep["ws_events"]["sent_kinds"] == {"CONNECT": 1, "PING": 1}
+    assert rep["ws_events"]["recv_kinds"] == {"other": 1}
+    assert rep["matches"] == [{"connect_key": "auth_token", "session_key": "accessToken2"}]
+    assert "BYTESSECRET" not in json.dumps(rep)
+
+
+def test_auth_check_note_explains_no_ws_at_all(tmp_path):
+    cap = tmp_path / "asa-network.ndjson"
+    cap.write_text(_ws_line("request", "") + "\n", encoding="utf-8")
+    rep = asa_ws.auth_check(str(cap), {})
+    assert rep["ws_events"]["open"] == 0
+    assert "push client did not start" in rep["note"]
+    assert "market hours" in rep["note"]
