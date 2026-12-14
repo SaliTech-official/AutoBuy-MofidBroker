@@ -202,7 +202,7 @@ def _collect_one(url: str, topics: list[str], fields: dict, headers: dict,
         if signer is not None:
             fields = signer(str(info))  # sign the INFO nonce — nkey auth
         connect = {"verbose": False, "pedantic": False, "protocol": 1,
-                   "no_responders": True}
+                   "headers": True, "no_responders": True}
         connect.update(fields)
         ws.send("CONNECT " + json.dumps(connect) + "\r\n")
         ws.send("PING\r\n")
@@ -741,6 +741,7 @@ def extract_pusher_creds(data) -> dict:
     found_jwt = found_nkey = None
     seed_cands: list[bytes] = []
     shape: list[dict] = []
+    urls_found: list[str] = []
 
     def walk(obj, path=""):
         nonlocal found_jwt, found_nkey
@@ -774,6 +775,8 @@ def extract_pusher_creds(data) -> dict:
                 if cands:
                     kind = f"seed-bytes({len(cands)} cand)"
                     seed_cands.extend(cands)
+            if obj.startswith(("ws://", "wss://")) and "url" in path.lower():
+                urls_found.append(obj)  # official push cluster — not a secret
             shape.append({"path": path, "len": len(obj), "kind": kind})
 
     walk(data)
@@ -787,7 +790,8 @@ def extract_pusher_creds(data) -> dict:
         else:
             seed = seed_cands[0]
     return {"jwt": found_jwt, "nkey": found_nkey, "seed": seed,
-            "seed_unverified": seed_unverified, "shape": shape}
+            "seed_unverified": seed_unverified, "shape": shape,
+            "urls": urls_found}
 
 
 def collect_signed(isin: str, creds: dict, *, seconds: float = 5.0,
@@ -824,7 +828,7 @@ def collect_signed(isin: str, creds: dict, *, seconds: float = 5.0,
 
     topics = [t.format(isin=isin) for t in TOPIC_TEMPLATES]
     errors: list[str] = []
-    for url in (urls or PUSH_URLS):
+    for url in (urls or creds.get("urls") or PUSH_URLS):
         try:
             out = _collect_one(url, topics, {}, {}, seconds, ws_factory, signer=signer)
         except Exception as e:  # noqa: BLE001 — try the next cluster node
