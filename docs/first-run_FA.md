@@ -63,7 +63,7 @@ python -m pip install -r requirements.txt
 - در هر ترمینال جدید باید دوباره فعالش کنید: `.\.venv\Scripts\Activate.ps1`
 - اگر PowerShell اجازه اجرای اسکریپت نداد:
   `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`
-- در ادامه، به‌جای `python main.py` از همان محیط فعال استفاده کنید؛ اگر فراموش
+- در ادامه، به‌جای `python mofid/main.py` از همان محیط فعال استفاده کنید؛ اگر فراموش
   کردید فعال‌سازی را: `.\.venv\Scripts\python.exe main.py --symbol فولاد ...`
 
 **راه B (تعمیر pip سیستم):**
@@ -112,7 +112,7 @@ DEFAULT_BUY_TIME=08:44:58
 ## 3) تست دودی — قبل از روز معاملاتی (بی‌خطر)
 
 ```bash
-python smoke_test.py --symbol فولاد
+python mofid/smoke_test.py --symbol فولاد
 ```
 
 - لاگین می‌کند، نماد را پیدا و فرم خرید را پر می‌کند، قیمت/تعداد را تأیید می‌کند،
@@ -129,10 +129,10 @@ python smoke_test.py --symbol فولاد
 ```bash
 # سناریوی «تست آرام» (پیشنهادی برای اولین بار): حدود ۰۹:۰۰، بازار باز است
 # و سفارش بلافاصله ثبت می‌شود — ریسک لحظه باز شدن را ندارد.
-python main.py --symbol فولاد --time 09:00:00
+python mofid/main.py --symbol فولاد --time 09:00:00
 
 # سناریوی هدف اصلی ربات: صف لحظه باز شدن بازار (۰۸:۴۴:۵۸ → ۰۸:۴۵:۰۰)
-python main.py --symbol فولاد --time 08:44:58
+python mofid/main.py --symbol فولاد --time 08:44:58
 ```
 
 برای اولین تست، `PRICE_MODE=ceiling` (پیش‌فرض) بماند: سفارش با سقف قیمت ثبت

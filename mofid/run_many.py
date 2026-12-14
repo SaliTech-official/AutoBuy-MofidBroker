@@ -9,8 +9,8 @@ Every instance plays by the same broker rules (the 300 ms submit gate is per
 account and enforced server-side; nothing here changes any timing).
 
 Usage:
-    python run_many.py --config run_many.json
-    python run_many.py --config run_many.json --dry-run   # show the plan only
+    python mofid/run_many.py --config run_many.json
+    python mofid/run_many.py --config run_many.json --dry-run   # show the plan only
 
 Config (JSON list):
 [

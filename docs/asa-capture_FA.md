@@ -49,7 +49,7 @@ password/user/otp/captcha همیشه mask می‌شوند.
 
 2. اجرا:
    ```bat
-   python asa_capture.py
+   python agah/asa_capture.py
    ```
    مرورگر کروم باز می‌شود و به `online.agah.com` می‌رود.
 
@@ -111,7 +111,7 @@ password/user/otp/captcha همیشه mask می‌شوند.
 1. در همان پنجره یک بار **Ctrl+F5** بزن و ۳۰ ثانیه صبر کن (ابزار هم یک بار خودش reload می‌کند).
 2. اگر نشد، مرورگر را ببند و با آدرس صفحهٔ ورود اجرا کن:
    ```bat
-   python asa_capture.py --url https://online.agah.com/login
+   python agah/asa_capture.py --url https://online.agah.com/login
    ```
 3. اگر باز هم ماند، از **مسیر دستی (HAR)** برو — بدون هیچ مرورگر خودکار:
 
@@ -132,7 +132,7 @@ password/user/otp/captcha همیشه mask می‌شوند.
    `artifacts/asa.har`.
 8. تبدیل به گزارش (یا بگو تا من انجام دهم):
    ```bat
-   python asa_capture.py --parse-har artifacts\asa.har
+   python agah/asa_capture.py --parse-har artifacts\asa.har
    ```
    همان `asa-api-report.md` ساخته می‌شود و رمزها همچنان mask می‌شوند. در این حالت
    بخش‌های گیت خالی‌اند؛ درخواست خریدِ بلوکه‌شده زیر «Every mutating request seen» می‌آید.

@@ -2,11 +2,11 @@
 Main entry point — CLI orchestration for AutoBuy-MofidBroker (Playwright).
 
 Usage:
-    python main.py --time 08:44:58
-    python main.py --time 09:00:00 --verify-order
-    python main.py --time 08:44:58 --no-verify
-    python main.py --symbol فولاد --time 08:59:59
-    python main.py --manual          # old behavior: prepare order by hand
+    python mofid/main.py --time 08:44:58
+    python mofid/main.py --time 09:00:00 --verify-order
+    python mofid/main.py --time 08:44:58 --no-verify
+    python mofid/main.py --symbol فولاد --time 08:59:59
+    python mofid/main.py --manual          # old behavior: prepare order by hand
 """
 
 import argparse
@@ -105,10 +105,10 @@ def parse_args(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python main.py --time 08:44:58
-  python main.py --time 08:59:59 --symbol فولاد
-  python main.py --time 08:44:58 --no-verify
-  python main.py --manual
+  python mofid/main.py --time 08:44:58
+  python mofid/main.py --time 08:59:59 --symbol فولاد
+  python mofid/main.py --time 08:44:58 --no-verify
+  python mofid/main.py --manual
         """,
     )
     parser.add_argument(

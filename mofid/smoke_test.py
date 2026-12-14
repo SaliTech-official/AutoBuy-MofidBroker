@@ -7,8 +7,8 @@ auto-prepare the order (navigate + fill price/qty) → verify the buy button
 exists → screenshot every stage → close.
 
 Usage:
-    python smoke_test.py            # uses SYMBOL / QUANTITY / PRICE_MODE from .env
-    python smoke_test.py --symbol فولاد
+    python mofid/smoke_test.py            # uses SYMBOL / QUANTITY / PRICE_MODE from .env
+    python mofid/smoke_test.py --symbol فولاد
 """
 
 import argparse
