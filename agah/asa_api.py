@@ -579,13 +579,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--session", default=SESSION_FILE, help="session cache file (default: asa-token.json)")
     p.add_argument("--isin", help="band: the symbol's ISIN (e.g. IRO1KSHJ0001)")
     p.add_argument("--seconds", type=float, default=5.0, help="band: how long to listen (default 5s)")
+    p.add_argument("--fresh", action="store_true",
+                   help="login: clear the saved browser session first and show the login form")
     args = p.parse_args(argv)
 
     if args.cmd == "login":
         from broker_asa import login_interactive  # local import — avoids a module cycle
 
         try:
-            session = login_interactive(session_path=args.session)
+            session = login_interactive(session_path=args.session, fresh=args.fresh)
         except Exception as e:  # noqa: BLE001 — friendly CLI errors
             print(f"Login failed: {e}")
             if "Executable doesn't exist" in str(e) or "playwright install" in str(e):
@@ -593,6 +595,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"OK — session cached to {args.session} (keep this file private).")
         print(f"userIdentifier captured: {'yes' if session.get('userIdentifier') else 'NO'}")
+        print(f"push token (accessToken2) captured: {'yes' if session.get('accessToken2') else 'NO'}")
+        if not session.get("accessToken2"):
+            print("Without accessToken2 the price-band (band) command cannot work —")
+            print("run again with:  python agah/asa_api.py login --fresh")
         return 0
 
     session = load_session(args.session)
