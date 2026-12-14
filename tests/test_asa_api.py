@@ -190,7 +190,7 @@ def test_session_roundtrip(tmp_path):
 
 
 class _FakePage:
-    """Registers canned events synchronously at `on()` time."""
+    """Instant-dispatch fake: canned events fire at `on()` registration."""
 
     def __init__(self, resp=None, req=None):
         self._resp, self._req = resp, req
@@ -200,6 +200,40 @@ class _FakePage:
             cb(self._resp)
         elif event == "request" and self._req is not None:
             cb(self._req)
+
+    def wait_for_timeout(self, _ms):
+        pass
+
+
+class _PumpPage:
+    """Realistic fake: events dispatch ONLY during Playwright calls
+    (wait_for_timeout/goto/wait_for_url) — exactly like the sync Playwright
+    API, where a plain time.sleep() starves the dispatcher and listeners
+    never fire. This is the regression fake for the asa-token.json bug."""
+
+    def __init__(self, resp=None, req=None):
+        self._resp, self._req = resp, req
+        self._handlers = []
+
+    def on(self, event, cb):
+        self._handlers.append((event, cb))  # queued, not fired
+
+    def _pump(self):
+        handlers, self._handlers = self._handlers, []
+        for event, cb in handlers:
+            if event == "response" and self._resp is not None:
+                cb(self._resp)
+            elif event == "request" and self._req is not None:
+                cb(self._req)
+
+    def wait_for_timeout(self, _ms):
+        self._pump()
+
+    def wait_for_url(self, *_a, **_k):
+        self._pump()
+
+    def goto(self, *_a, **_k):
+        self._pump()
 
 
 class _FakeResp:
@@ -224,6 +258,24 @@ def test_extract_session_falls_back_to_request_headers():
     s = asa_api.extract_asa_session(_FakePage(req=_FakeReq()), timeout=1.0)
     assert s["accessToken"] == "FALLBACK"
     assert s["userIdentifier"] == "FB-UID"
+
+
+def test_session_events_dispatch_only_when_pumped():
+    """Regression: the wait loop MUST pump Playwright calls (wait_for_timeout)
+    — a plain time.sleep() never dispatches queued listeners, so login ended
+    with 'No AsaTrader token captured' and no asa-token.json was written."""
+    s = asa_api.extract_asa_session(_PumpPage(resp=_FakeResp()), timeout=2.0)
+    assert s == {"accessToken": "AT", "refreshToken": "RT", "userIdentifier": "UID"}
+
+
+def test_watch_before_wait_catches_early_events():
+    """watch_session registers listeners immediately — events that fire
+    before wait_session starts must not be lost."""
+    page = _PumpPage(req=_FakeReq())
+    found = asa_api.watch_session(page)
+    page._pump()  # request happens "while the UI is being waited on"
+    s = asa_api.wait_session(found, page, timeout=1.0)
+    assert s["accessToken"] == "FALLBACK" and s["userIdentifier"] == "FB-UID"
 
 
 def test_extract_session_times_out_without_signals():
