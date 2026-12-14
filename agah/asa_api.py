@@ -214,6 +214,10 @@ def watch_session(page) -> dict:
                 found["accessToken"] = d["accessToken"]
             if d.get("refreshToken"):
                 found["refreshToken"] = d["refreshToken"]
+            if d.get("accessToken2"):
+                # The push-server (NATS) JWT — needed for mdpThreshold
+                # price-band reads (asa_ws).
+                found["accessToken2"] = d["accessToken2"]
             if d.get("userIdentifier"):
                 found["userIdentifier"] = d["userIdentifier"]
         except Exception:  # noqa: BLE001 — never break the page over parsing
@@ -245,11 +249,14 @@ def wait_session(found: dict, page, timeout: float = 30.0) -> dict:
     end = time.time() + timeout
     while time.time() < end:
         if found.get("accessToken") and found.get("userIdentifier"):
-            return {
+            out = {
                 "accessToken": found["accessToken"],
                 "refreshToken": found.get("refreshToken"),
                 "userIdentifier": found["userIdentifier"],
             }
+            if found.get("accessToken2"):
+                out["accessToken2"] = found["accessToken2"]
+            return out
         try:
             page.wait_for_timeout(250)
         except Exception as e:
@@ -568,8 +575,10 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     p = argparse.ArgumentParser(description="AsaTrader (Agah) API — read-only smoke + one-time login.")
-    p.add_argument("cmd", choices=["login", "config", "portfolio", "orders", "trades"])
+    p.add_argument("cmd", choices=["login", "config", "portfolio", "orders", "trades", "band"])
     p.add_argument("--session", default=SESSION_FILE, help="session cache file (default: asa-token.json)")
+    p.add_argument("--isin", help="band: the symbol's ISIN (e.g. IRO1KSHJ0001)")
+    p.add_argument("--seconds", type=float, default=5.0, help="band: how long to listen (default 5s)")
     args = p.parse_args(argv)
 
     if args.cmd == "login":
@@ -590,6 +599,26 @@ def main(argv: list[str] | None = None) -> int:
     if not session:
         print(f"No cached session in {args.session!r} — run:  python agah/asa_api.py login")
         return 2
+
+    if args.cmd == "band":
+        if not args.isin:
+            print("band needs --isin (e.g. --isin IRO1KSHJ0001)")
+            return 2
+        nats_jwt = session.get("accessToken2")
+        if not nats_jwt:
+            print("This session has no accessToken2 (push token) — run login again: "
+                  "python agah/asa_api.py login")
+            return 4
+        import asa_ws
+
+        try:
+            dump = asa_ws.collect(args.isin, nats_jwt, seconds=args.seconds)
+        except asa_ws.AsaWsError as e:
+            print(f"push error: {e}")
+            return 1
+        print(json.dumps(dump, ensure_ascii=False, indent=2)[:12000])
+        return 0
+
     client = AsaApiClient(
         session["accessToken"], session["userIdentifier"], UrllibTransport()
     )
