@@ -349,3 +349,45 @@ def test_session_captures_accessToken2_push_token():
     # absent accessToken2 must NOT create a bogus key
     s2 = asa_api.extract_asa_session(_FakePage(resp=_FakeResp()), timeout=1.0)
     assert "accessToken2" not in s2
+
+
+def test_band_rest_probe_prints_status_and_body(monkeypatch, capsys):
+    """The old-platform watch endpoint probe: cookie-auth GET, read-only,
+    dumps status + raw body so the schema can be pinned."""
+
+    class _Req:
+        def get(self, url, timeout=None):
+            class _Resp:
+                status = 200
+
+                def text(self):
+                    return '{"minPrice": 12000, "maxPrice": 13000}'
+
+            return _Resp()
+
+    class _Ctx:
+        request = _Req()
+
+        def close(self):
+            pass
+
+    class _PW:
+        def __init__(self):
+            self.chromium = self
+
+        def launch_persistent_context(self, *a, **k):
+            return _Ctx()
+
+    class _CM:
+        def __enter__(self):
+            return _PW()
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", lambda: _CM())
+    rc = asa_api.main(["band-rest", "--isin", "IRO1NOVN0001"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "status: 200" in out and "maxPrice" in out
+    assert "GetInstrumentInfo?isin=IRO1NOVN0001" in out

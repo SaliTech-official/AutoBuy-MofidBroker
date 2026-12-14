@@ -570,12 +570,39 @@ def _print_json(data) -> None:
     print(json.dumps(_redact(data), ensure_ascii=False, indent=2)[:8000])
 
 
+def _band_rest(isin: str) -> int:
+    """Read-only probe: the old-platform watch endpoint (cookie-auth).
+
+    GET https://online.agah.com/Watch/GetInstrumentInfo?isin=... — a candidate
+    REST source for the daily price band (seen in the ezmoney project's
+    asa.py). Dumps status + body so the schema can be pinned. Never places
+    orders; prints nothing secret."""
+    from playwright.sync_api import sync_playwright
+
+    url = f"{WEB_ORIGIN}/Watch/GetInstrumentInfo?isin={isin}"
+    print(f"GET {url}  (read-only)")
+    with sync_playwright() as pw:
+        context = pw.chromium.launch_persistent_context(
+            user_data_dir="chrome-profiles/asa", headless=False, viewport=None)
+        try:
+            resp = context.request.get(url, timeout=30_000)
+            print(f"status: {resp.status}")
+            body = resp.text()
+            print(body[:4000] if body else "(empty body)")
+        finally:
+            try:
+                context.close()
+            except Exception:  # noqa: BLE001 — window may already be closed
+                pass
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     p = argparse.ArgumentParser(description="AsaTrader (Agah) API — read-only smoke + one-time login.")
-    p.add_argument("cmd", choices=["login", "config", "portfolio", "orders", "trades", "band"])
+    p.add_argument("cmd", choices=["login", "config", "portfolio", "orders", "trades", "band", "band-rest"])
     p.add_argument("--session", default=SESSION_FILE, help="session cache file (default: asa-token.json)")
     p.add_argument("--isin", help="band: the symbol's ISIN (e.g. IRO1KSHJ0001)")
     p.add_argument("--seconds", type=float, default=5.0, help="band: how long to listen (default 5s)")
@@ -600,6 +627,12 @@ def main(argv: list[str] | None = None) -> int:
             print("Without accessToken2 the price-band (band) command cannot work —")
             print("run again with:  python agah/asa_api.py login --fresh")
         return 0
+
+    if args.cmd == "band-rest":
+        if not args.isin:
+            print("band-rest needs --isin (e.g. --isin IRO1NOVN0001)")
+            return 2
+        return _band_rest(args.isin)
 
     session = load_session(args.session)
     if not session:

@@ -139,6 +139,7 @@ class TrafficRecorder:
 
     def __init__(self):
         self.records: list[dict] = []
+        self._seen_ws: set[int] = set()
 
     def attach(self, page):
         page.on("request", self._on_request)
@@ -211,6 +212,9 @@ class TrafficRecorder:
     def _on_websocket(self, ws):
         """Log WS URL and a few frames per direction — orders may travel here."""
         try:
+            if id(ws) in self._seen_ws:  # page + context double-registration
+                return
+            self._seen_ws.add(id(ws))
             self.records.append(
                 {
                     "ts": datetime.now().isoformat(timespec="milliseconds"),
