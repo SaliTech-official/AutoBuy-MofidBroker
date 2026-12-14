@@ -13,14 +13,14 @@ from pathlib import Path
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 
-load_dotenv(Path(__file__).parent / ".env")
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 URL = os.getenv("BROKER_URL", "https://d.easytrader.ir/")
 USER = os.getenv("MOFID_USER", "")
 PASS = os.getenv("MOFID_PASS", "")
 SYMBOL = os.getenv("SYMBOL", "") or "فولاد"
 
-OUT = Path(__file__).parent / "artifacts"
+OUT = Path(__file__).resolve().parent.parent / "artifacts"
 OUT.mkdir(exist_ok=True)
 
 DUMP_JS = """

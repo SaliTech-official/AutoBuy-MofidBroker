@@ -188,9 +188,11 @@ def test_describe_never_leaks_the_token(tmp_path):
 
 
 def test_default_path_is_project_relative():
+    # Project root = repo root (one level above mofid/) — the cache must land
+    # in the same place as before the mofid//agah/ folder split.
     resolved = token_store.resolve_path(".mofid_token.json")
     assert resolved.is_absolute()
-    assert resolved.parent == Path(token_store.__file__).resolve().parent
+    assert resolved.parent == Path(token_store.__file__).resolve().parent.parent
 
 
 # ── ApiClock ───────────────────────────────────────────

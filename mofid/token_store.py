@@ -37,9 +37,10 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# Relative paths resolve against the project root (next to config.py), so the
-# cache lands in the same place no matter which directory the bot starts from.
-PROJECT_DIR = Path(__file__).resolve().parent
+# Relative paths resolve against the project root (repo root, one level above
+# this mofid/ dir), so the cache lands in the same place no matter which
+# directory the bot starts from.
+PROJECT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_PATH = ".mofid_token.json"
 
 # A token must remain valid at least this long to be worth reusing — otherwise

@@ -377,13 +377,15 @@ _FORBIDDEN_IMPORT = re.compile(
 
 def test_agah_tooling_never_imports_mofid_modules():
     """«فقط با مفید قاطی نشه» — enforced: no cross-imports, ever."""
-    for fname in ("asa_capture.py", "locators_asa.py"):
-        src = (REPO_ROOT / fname).read_text(encoding="utf-8")
+    for path in sorted((REPO_ROOT / "agah").glob("*.py")):
+        src = path.read_text(encoding="utf-8")
         m = _FORBIDDEN_IMPORT.search(src)
-        assert m is None, f"{fname} imports a Mofid module: {m.group(0)!r}"
+        assert m is None, f"{path.name} imports a Mofid module: {m.group(0)!r}"
 
 
 def test_agah_env_names_are_distinct_from_mofid():
-    src = (REPO_ROOT / "asa_capture.py").read_text(encoding="utf-8")
-    assert "AGAH_USER" in src and "AGAH_PASS" in src
-    assert "MOFID_USER" not in src and "MOFID_PASS" not in src
+    for path in sorted((REPO_ROOT / "agah").glob("*.py")):
+        src = path.read_text(encoding="utf-8")
+        assert "MOFID_USER" not in src and "MOFID_PASS" not in src, path.name
+    cap = (REPO_ROOT / "agah" / "asa_capture.py").read_text(encoding="utf-8")
+    assert "AGAH_USER" in cap and "AGAH_PASS" in cap
