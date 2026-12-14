@@ -15,7 +15,7 @@
 ## گام ۱ — یک بار: لاگین و ذخیرهٔ توکن
 
 ```
-python asa_api.py login
+python agah/asa_api.py login
 ```
 
 مرورگر (پروفایل جدا `chrome-profiles/asa`) باز می‌شود؛ خودت وارد شو
@@ -29,10 +29,10 @@ python asa_api.py login
 ## گام ۲ — تست فقط-خواندنی (هیچ سفارشی ثبت نمی‌شود)
 
 ```
-python asa_api.py config
-python asa_api.py orders
-python asa_api.py portfolio
-python asa_api.py trades
+python agah/asa_api.py config
+python agah/asa_api.py orders
+python agah/asa_api.py portfolio
+python agah/asa_api.py trades
 ```
 
 اگر توکن منقضی شده باشد پیام `Token expired` می‌گیری — دوباره `login`.

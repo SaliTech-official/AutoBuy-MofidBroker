@@ -588,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
 
     session = load_session(args.session)
     if not session:
-        print(f"No cached session in {args.session!r} — run:  python asa_api.py login")
+        print(f"No cached session in {args.session!r} — run:  python agah/asa_api.py login")
         return 2
     client = AsaApiClient(
         session["accessToken"], session["userIdentifier"], UrllibTransport()
@@ -603,7 +603,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             data = client.trades_today()
     except AsaApiAuthError:
-        print("Token expired — run:  python asa_api.py login")
+        print("Token expired — run:  python agah/asa_api.py login")
         return 3
     except AsaApiError as e:
         print(f"API error: {e}")

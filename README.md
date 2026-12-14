@@ -86,7 +86,7 @@ See [`.env.example`](.env.example) for the full list (timeouts, retry counts, lo
 ### Single instance (auto-prepared order)
 
 ```bash
-python main.py --time 08:44:58 --symbol فولاد
+python mofid/main.py --time 08:44:58 --symbol فولاد
 ```
 
 `--symbol` overrides `SYMBOL`; the target time defaults to `DEFAULT_BUY_TIME`.
@@ -94,13 +94,13 @@ python main.py --time 08:44:58 --symbol فولاد
 ### Skip order verification
 
 ```bash
-python main.py --time 09:00:00 --no-verify
+python mofid/main.py --time 09:00:00 --no-verify
 ```
 
 ### Disable the API for one run
 
 ```bash
-python main.py --no-api
+python mofid/main.py --no-api
 ```
 
 With `API_MODE=true` (default) the bot logs in with Playwright and then does
@@ -158,9 +158,9 @@ the opening millisecond.
 ### Reuse the cached API token (skip the login)
 
 ```bash
-python main.py --time 08:44:58 --symbol فولاد   # run 1 — logs in, caches the JWT (~12 h)
-python main.py --time 08:44:58 --symbol فولاد   # run 2 — no login: cached token reused
-python main.py --no-token-cache                 # force a fresh Playwright login
+python mofid/main.py --time 08:44:58 --symbol فولاد   # run 1 — logs in, caches the JWT (~12 h)
+python mofid/main.py --time 08:44:58 --symbol فولاد   # run 2 — no login: cached token reused
+python mofid/main.py --no-token-cache                 # force a fresh Playwright login
 ```
 
 The token harvested after a successful login is saved to `TOKEN_CACHE_PATH`.
@@ -175,7 +175,7 @@ resumes the previous account's session. See
 ### Legacy manual preparation
 
 ```bash
-python main.py --manual
+python mofid/main.py --manual
 ```
 
 The bot logs in, then pauses so you can fill the ticket yourself — the old behavior.
@@ -184,12 +184,12 @@ The bot logs in, then pauses so you can fill the ticket yourself — the old beh
 
 Terminal 1:
 ```bash
-INSTANCE_ID=folad CHROME_USER_DATA_DIR=C:\chrome-folad SYMBOL=فولاد QUANTITY=10 python main.py
+INSTANCE_ID=folad CHROME_USER_DATA_DIR=C:\chrome-folad SYMBOL=فولاد QUANTITY=10 python mofid/main.py
 ```
 
 Terminal 2:
 ```bash
-INSTANCE_ID=kalan CHROME_USER_DATA_DIR=C:\chrome-kalan SYMBOL=کالن QUANTITY=5 python main.py
+INSTANCE_ID=kalan CHROME_USER_DATA_DIR=C:\chrome-kalan SYMBOL=کالن QUANTITY=5 python mofid/main.py
 ```
 
 Each instance has its own Chrome profile (no cookie/login conflicts) and tagged log lines.
@@ -199,8 +199,8 @@ Each instance has its own Chrome profile (no cookie/login conflicts) and tagged 
 Put the rows in `run_many.json` (git-ignored; keep credentials in env vars) and:
 
 ```bash
-python run_many.py --config run_many.json
-python run_many.py --config run_many.json --dry-run   # show the plan only
+python mofid/run_many.py --config run_many.json
+python mofid/run_many.py --config run_many.json --dry-run   # show the plan only
 ```
 
 Each row launches an independent `main.py` **process** (own Chrome profile,
@@ -213,12 +213,24 @@ Full walkthrough — config format, credentials, launch day, troubleshooting:
 
 ---
 
-## Agah (AsaTrader) port — separate, WIP
+## Agah (AsaTrader) port — separate, complete
 
-New files only (`asa_api.py`, `broker_asa.py`, `locators_asa.py`,
-`asa_capture.py`) — nothing here touches the Mofid code path. Endpoint
-capture tooling and guide: [docs/asa-capture_FA.md](docs/asa-capture_FA.md);
-API client walkthrough: [docs/asa-api_FA.md](docs/asa-api_FA.md) (Persian).
+Physical separation per project convention: **`mofid/`** (Mofid bot — the
+original modules, unchanged) and **`agah/`** (AsaTrader bot: `asa_api.py`,
+`broker_asa.py`, `asa_flow.py`, `asa_run.py`, `asa_run_many.py`,
+`asa_errors.py`, `asa_capture.py`). No cross-imports between the two —
+enforced by tests. Run everything from the repo root.
+
+**Full usage guide (Persian): [docs/asa-run_FA.md](docs/asa-run_FA.md)** —
+setup, login, one buy at 08:44:58, multi-account rows, troubleshooting.
+Endpoint capture tooling: [docs/asa-capture_FA.md](docs/asa-capture_FA.md);
+API client reference: [docs/asa-api_FA.md](docs/asa-api_FA.md).
+
+```bat
+python agah/asa_api.py login                                &:: once per account
+python agah/asa_run.py --isin IRO1KSHJ0001 --price 13330 --quantity 1300 --time 08:44:58
+python agah/asa_run_many.py --config asa_run_many.json --dry-run
+```
 
 ---
 
@@ -247,7 +259,7 @@ Real-browser smoke test — runs the whole flow **except the buy click**, screen
 stage to `artifacts/`:
 
 ```bash
-python smoke_test.py --symbol فولاد
+python mofid/smoke_test.py --symbol فولاد
 ```
 
 It asserts the ticket symbol/quantity/price and that the buy button is visible, then exits

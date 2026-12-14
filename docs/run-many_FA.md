@@ -66,7 +66,7 @@ set ACC1_USER=0015...
 set ACC1_PASS=...
 set ACC2_USER=...
 set ACC2_PASS=...
-python run_many.py --config run_many.json
+python mofid/run_many.py --config run_many.json
 ```
 
 ### روش ساده: متن ساده داخل JSON
@@ -87,7 +87,7 @@ python run_many.py --config run_many.json
 ## قدم ۳ — پیش‌نمایش (بدون اجرا)
 
 ```bat
-python run_many.py --config run_many.json --dry-run
+python mofid/run_many.py --config run_many.json --dry-run
 ```
 
 جدول برنامه را چاپ می‌کند (id، نماد، تعداد، کاربرِ mask‌شده، ساعت) و هیچ‌چیز را اجرا
@@ -99,7 +99,7 @@ python run_many.py --config run_many.json --dry-run
 حدود **۰۸:۳۵ تا ۰۸:۴۰** اجرا کن (چند دقیقه قبل از باز شدن بازار):
 
 ```bat
-python run_many.py --config run_many.json
+python mofid/run_many.py --config run_many.json
 ```
 
 همهٔ سطرها همان لحظه بالا می‌آیند؛ هر نمونه آماده‌سازی (لاگین/جستجوی نماد/چیدن قیمت)
@@ -116,7 +116,7 @@ python run_many.py --config run_many.json
 ## نکات طلایی
 
 - ⚠️ این اجرا **سفارش واقعی** می‌زند. برای تستِ قبل از روز خرید فقط از `--dry-run`
-  یا `python smoke_test.py --symbol فولاد` استفاده کن (هر دو بدون ارسال سفارش).
+  یا `python mofid/smoke_test.py --symbol فولاد` استفاده کن (هر دو بدون ارسال سفارش).
 - هر سطر حدود یک کروم باز می‌کند → برای N اکانت چیزی حدود N×۴۰۰ مگابایت رم
   (مثلاً ۱۰ اکانت → ۸ گیگابایت امن).
 - throttle هر اکانت مستقل است؛ چند اکانت هم‌زمان به هم فشار نمی‌آورند

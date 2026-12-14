@@ -29,8 +29,8 @@ Read-only GETs flow normally so the report also covers market-data and
 order-list endpoints. A real order can never reach the broker.
 
 Usage (interactive):
-    python asa_capture.py                 # guided: Enter at each step
-    python asa_capture.py --no-prefill    # do not pre-fill AGAH_USER/AGAH_PASS
+    python agah/asa_capture.py                 # guided: Enter at each step
+    python agah/asa_capture.py --no-prefill    # do not pre-fill AGAH_USER/AGAH_PASS
 
 Env (optional): AGAH_USER / AGAH_PASS — only pre-fills the login form; captcha
 and any SMS code are always completed by hand. Nothing secret is ever logged:
