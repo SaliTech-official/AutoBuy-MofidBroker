@@ -374,6 +374,14 @@ class AsaApiClient:
     def trades_today(self) -> dict | list:
         return self._request("GET", "/api/v1/trades/today")
 
+    def push_nats(self) -> dict | list:
+        """GET /api/v1/pusher/nats — the push-server credentials (READ-ONLY).
+
+        Live capture showed this response carries the push ``privateKey``.
+        The values are SECRET — never print them; asa_ws.extract_pusher_creds
+        turns them into a safe shape report + signable credentials."""
+        return self._request("GET", "/api/v1/pusher/nats")
+
     # ── portfolio helpers (schema captured 2026-12-15) ────
     @staticmethod
     def _portfolio_rows(data) -> list[dict]:
@@ -645,16 +653,31 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         import asa_ws
 
-        tokens = {k: session.get(k) for k in
-                  ("accessToken2", "accessToken", "refreshToken", "userIdentifier")}
-        if not tokens.get("accessToken2"):
-            print("note: no accessToken2 in this session — trying the other tokens anyway.")
+        client = AsaApiClient(session["accessToken"], session["userIdentifier"], UrllibTransport())
         try:
-            report = asa_ws.probe_auth(args.isin, tokens, seconds=args.seconds)
+            pusher = client.push_nats()
+        except AsaApiAuthError:
+            print("Token expired — run:  python agah/asa_api.py login")
+            return 3
+        except AsaApiError as e:
+            print(f"pusher/nats failed: {e}")
+            return 1
+        creds = asa_ws.extract_pusher_creds(pusher if isinstance(pusher, (dict, list)) else {})
+        print("pusher/nats shape (names/kinds only — no secrets):")
+        print(json.dumps(creds["shape"], ensure_ascii=False, indent=2)[:4000])
+        print(f"creds: jwt={'yes' if creds['jwt'] else 'NO'} "
+              f"nkey={'yes' if creds['nkey'] else 'no'} "
+              f"seed={'yes' if creds['seed'] else 'NO'} "
+              f"seed_unverified={creds['seed_unverified']}")
+        if not creds["jwt"] and session.get("accessToken2"):
+            creds["jwt"] = session["accessToken2"]
+            print("note: no jwt in pusher/nats — trying accessToken2 as the CONNECT jwt.")
+        try:
+            dump = asa_ws.collect_signed(args.isin, creds, seconds=args.seconds)
         except asa_ws.AsaWsError as e:
             print(f"push error: {e}")
             return 1
-        print(json.dumps(report, ensure_ascii=False, indent=2)[:14000])
+        print(json.dumps(dump, ensure_ascii=False, indent=2)[:14000])
         return 0
 
     client = AsaApiClient(

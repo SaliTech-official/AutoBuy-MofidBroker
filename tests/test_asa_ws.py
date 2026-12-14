@@ -454,3 +454,88 @@ def test_extract_body_hints_finds_tse_style_names():
     # lastPrice (no min/max) and maxQuantity (no price/gel) are NOT band fields
     assert "lastPrice" not in hints["band_fields"]
     assert "maxQuantity" not in hints["band_fields"]
+
+
+# ── pusher/nats credentials + signed CONNECT (nkey auth) ──────────
+def test_info_nonce_extraction():
+    assert asa_ws._info_nonce('INFO {"server_id":"X","nonce":"abc"}\r\n') == "abc"
+    assert asa_ws._info_nonce("INFO {}\r\n") == ""
+
+
+def test_extract_pusher_creds_shapes():
+    import base64
+
+    from nacl.signing import SigningKey
+
+    seed_bytes = bytes(range(32))
+    seed32 = base64.b64encode(seed_bytes).decode()
+    jwt = "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJ4In0.c2ln"
+
+    # 1) separate fields: base64 seed + jwt-shaped token + U-nkey
+    creds = asa_ws.extract_pusher_creds(
+        {"privateKey": seed32, "token": jwt, "userNkey": "U" + "A" * 54})
+    assert creds["jwt"] == jwt
+    assert creds["nkey"] == "U" + "A" * 54
+    assert creds["seed"] == seed_bytes
+    kinds = {s["path"]: s["kind"] for s in creds["shape"]}
+    assert kinds["privateKey"] == "seed-bytes(1 cand)" and kinds["token"] == "jwt"
+
+    # 2) .creds-style blob carrying both blocks
+    blob = ("-----BEGIN NATS USER JWT-----\n" + jwt
+            + "\n------END NATS USER JWT------\n\n"
+            "------BEGIN USER SEED------\n" + "S" + "B" * 57
+            + "\n------END USER SEED------\n")
+    creds2 = asa_ws.extract_pusher_creds({"privateKey": blob})
+    assert creds2["jwt"] == jwt and creds2["seed"] is not None
+    kinds2 = {s["path"]: s["kind"] for s in creds2["shape"]}
+    assert kinds2["privateKey"] == "creds-blob"
+
+    # 3) a seed that VALIDATES against the nkey → seed_unverified False
+    pub = SigningKey(seed_bytes).verify_key.encode()
+    nkey = base64.b32encode(bytes([0xA0, 0x00]) + pub + b"\x00\x00").decode().rstrip("=")
+    creds3 = asa_ws.extract_pusher_creds({"privateKey": seed32, "nkey": nkey, "token": jwt})
+    assert creds3["seed_unverified"] is False
+
+
+def test_collect_signed_signs_info_nonce():
+    """The signed CONNECT must carry a signature the server can verify."""
+    import base64
+
+    from nacl.signing import SigningKey
+
+    seed = bytes(range(32))
+    sk = SigningKey(seed)
+    nonce = "NONCE-ABC-123"
+    holder = {}
+
+    class _SignedWs(_FakeWs):
+        def __init__(self):
+            super().__init__([
+                f'INFO {{"server_id":"X","nonce":"{nonce}"}}\r\n'.encode(),
+                b"MSG mdpThreshold.IRO1NOVN0001 12 2\r\nhi\r\n",
+            ])
+
+    def factory(url):
+        holder["ws"] = _SignedWs()
+        return holder["ws"]
+
+    out = asa_ws.collect_signed(
+        "IRO1NOVN0001",
+        {"jwt": "eyJhbGci.eyJzdWIiOiJ4In0.c2ln", "nkey": "UFAKE",
+         "seed": seed, "seed_unverified": True},
+        seconds=0.05, urls=["wss://fake/"], ws_factory=factory)
+    connect_line = holder["ws"].sent[0]
+    fields = json.loads(connect_line[connect_line.find("{"):].strip())
+    assert fields["jwt"] == "eyJhbGci.eyJzdWIiOiJ4In0.c2ln" and fields["nkey"] == "UFAKE"
+    sig = fields["sig"]
+    sig_bytes = base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4))
+    sk.verify_key.verify(nonce.encode("utf-8"), sig_bytes)  # raises if bad
+    assert out["auth"] == {"jwt": True, "nkey": True, "seed_unverified": True}
+    assert any(f["kind"] == "MSG" for f in out["frames"])
+
+
+def test_collect_signed_requires_seed_and_jwt():
+    with pytest.raises(asa_ws.AsaWsError, match="no usable jwt/privateKey"):
+        asa_ws.collect_signed("IRO1NOVN0001", {"seed": None, "jwt": "x"})
+    with pytest.raises(asa_ws.AsaWsError, match="no usable jwt/privateKey"):
+        asa_ws.collect_signed("IRO1NOVN0001", {"seed": b"1" * 32, "jwt": None})
