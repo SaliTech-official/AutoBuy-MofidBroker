@@ -260,3 +260,67 @@ def test_auth_check_finds_http_source_of_connect_token(tmp_path):
         "connect_key": "auth_token", "where": "response", "method": "POST",
         "url": "https://tseonlineapi.agah.com/api/v1/users/authenticate"}]
     assert "SECRETTOKEN123" not in json.dumps(rep)
+
+
+# ── auth-check CLI UX: no placeholders, one-command live capture ──
+def test_auth_check_cli_missing_file_is_friendly(capsys):
+    """The user once pasted 'artifacts\\asa-network-<ts>.ndjson' literally —
+    that must fail with guidance, not a traceback."""
+    rc = asa_ws.main(["auth-check", "--capture", "artifacts/asa-network-<ts>.ndjson"])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "not found" in out and "placeholder" in out.lower()
+    assert "python agah/asa_ws.py auth-check" in out
+
+
+class _LivePage:
+    def __init__(self):
+        self.handlers = []
+        self.navigations = []
+
+    def on(self, event, cb):
+        self.handlers.append((event, cb))
+
+    def goto(self, url, **_k):
+        self.navigations.append(url)
+
+    def wait_for_timeout(self, _ms):
+        pass
+
+
+class _LiveCtx:
+    def __init__(self, page):
+        self.pages = [page]
+
+    def close(self):
+        pass
+
+
+class _LivePW:
+    def __init__(self, context):
+        self.chromium = self
+        self._ctx = context
+
+    def launch_persistent_context(self, **_k):
+        return self._ctx
+
+
+class _LivePWCM:
+    def __init__(self, context):
+        self._pw = _LivePW(context)
+
+    def __enter__(self):
+        return self._pw
+
+    def __exit__(self, *_a):
+        return False
+
+
+def test_capture_live_writes_ndjson(tmp_path, monkeypatch):
+    monkeypatch.setattr("playwright.sync_api.sync_playwright",
+                        lambda: _LivePWCM(_LiveCtx(_LivePage())))
+    path = asa_ws.capture_live(seconds=0.01, out_dir=str(tmp_path))
+    with open(path, encoding="utf-8") as f:
+        assert f.read() == ""  # fake page produced no traffic — file exists, empty
+    rep = asa_ws.auth_check(path, {})
+    assert rep["connect_found"] is False and rep["note"]

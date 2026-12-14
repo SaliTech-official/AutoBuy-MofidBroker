@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 
 # Push hosts seen live (run 2 used npush101, run 3 npush106; INFO lists the
@@ -414,6 +415,41 @@ def _partial_json_scalars(text: str) -> dict:
     return out
 
 
+# ── live capture (one command, no placeholders) ───────────────────
+def capture_live(seconds: float = 30.0, out_dir: str = "artifacts",
+                 url: str = "https://online.agah.com/") -> str:
+    """Open AsaTrader in the saved profile and record WS + HTTP frames.
+
+    The push (NATS) CONNECT fires on page load; the operator just leaves the
+    watchlist (دیده‌بان) open until the recording ends. Saves
+    artifacts/asa-network-<timestamp>.ndjson and returns its path.
+    """
+    import asa_capture  # reuse the recorder (agah-internal module)
+    from playwright.sync_api import sync_playwright
+
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(
+        out_dir, f"asa-network-{time.strftime('%Y%m%d-%H%M%S')}.ndjson")
+    recorder = asa_capture.TrafficRecorder()
+    with sync_playwright() as pw:
+        context = pw.chromium.launch_persistent_context(
+            user_data_dir="chrome-profiles/asa", headless=False, viewport=None)
+        page = context.pages[0] if context.pages else context.new_page()
+        try:
+            recorder.attach(page)  # BEFORE goto — the CONNECT fires on load
+            page.goto(url, wait_until="domcontentloaded")
+            end = time.time() + seconds
+            while time.time() < end:
+                page.wait_for_timeout(250)  # pump the sync-API dispatcher
+        finally:
+            try:
+                context.close()
+            except Exception:  # noqa: BLE001 — window may already be closed
+                pass
+    recorder.dump(out_path)
+    return out_path
+
+
 # ── CLI ───────────────────────────────────────────────────────────
 def main(argv=None) -> int:
     import argparse
@@ -423,20 +459,66 @@ def main(argv=None) -> int:
     p.add_argument("--isin", help="probe: the symbol's ISIN (e.g. IRO1NOVN0001)")
     p.add_argument("--seconds", type=float, default=5.0, help="probe: listen time per variant (default 5)")
     p.add_argument("--session", default="asa-token.json", help="session cache file")
-    p.add_argument("--capture", help="auth-check: the asa_capture ndjson with WS frames")
+    p.add_argument("--capture", help="auth-check: analyze an existing asa_capture ndjson "
+                                    "(omit to record a live one right now)")
+    p.add_argument("--record-seconds", type=float, default=30.0,
+                   help="auth-check: live recording time (default 30s)")
     args = p.parse_args(argv)
 
     if args.cmd == "auth-check":
-        if not args.capture:
-            print("auth-check needs --capture <asa-network-*.ndjson>")
-            return 2
+        capture_path = args.capture
+        if capture_path:
+            import glob
+
+            if not os.path.isfile(capture_path):
+                print(f"Capture file not found: {capture_path}")
+                print("Note: '<ts>' / '<timestamp>' in a command is a PLACEHOLDER — the real")
+                print("file name looks like asa-network-20261214-184530.ndjson")
+                existing = sorted(glob.glob(os.path.join("artifacts", "asa-network-*.ndjson")))
+                if existing:
+                    print("Captures found in artifacts/:")
+                    for one in existing:
+                        print(f"  {one}")
+                    print(f"Use the newest:  python agah/asa_ws.py auth-check --capture {existing[-1]}")
+                else:
+                    print("No captures found — record one with a single command:")
+                    print("  python agah/asa_ws.py auth-check")
+                return 2
+        else:
+            print("Opening the browser to record one live push session…")
+            print(f"For the next {args.record_seconds:.0f}s: just leave the watchlist open.")
+            try:
+                capture_path = capture_live(seconds=args.record_seconds)
+            except Exception as e:  # noqa: BLE001 — friendly CLI errors
+                print(f"Live recording failed: {e}")
+                if "Executable doesn't exist" in str(e) or "playwright install" in str(e):
+                    print("Playwright browsers are missing — run once:  python -m playwright install chromium")
+                return 1
+            print(f"Recorded → {capture_path}")
         try:
             with open(args.session, encoding="utf-8") as f:
                 session = json.load(f)
         except (OSError, ValueError):
             session = {}
-        report = auth_check(args.capture, session)
+        try:
+            report = auth_check(capture_path, session)
+        except OSError as e:
+            print(f"Cannot read capture {capture_path}: {e}")
+            return 2
         print(json.dumps(report, ensure_ascii=False, indent=2))
+        if report["matches"]:
+            for m in report["matches"]:
+                print(f"VERDICT: the real app sends session.{m['session_key']} "
+                      f"as connect.{m['connect_key']}.")
+        elif report["matches_by_prefix"]:
+            for m in report["matches_by_prefix"]:
+                print(f"VERDICT (truncated capture): session.{m['session_key']} "
+                      f"~ connect.{m['connect_key']}.")
+        elif report["connect_found"]:
+            print("VERDICT: the CONNECT token matches NONE of the session tokens —")
+            print("see token_source_in_http for the endpoint that issued it.")
+        else:
+            print("VERDICT: no CONNECT frame was recorded — did the page load the push stream?")
         return 0
 
     if not args.isin:
