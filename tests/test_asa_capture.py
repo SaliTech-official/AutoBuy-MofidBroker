@@ -266,8 +266,38 @@ def test_records_from_har_redacts_and_normalizes(tmp_path):
     assert "hunter2" not in blob
     assert "secret-token-123456" not in blob
     assert "[redacted]" in reqs[0]["body"]
-    assert '"token": "abc"' in (resps[0]["body"] or "")
+    # response bodies are redacted too — live tokens must never leak into reports
+    assert "abc" not in (resps[0]["body"] or "")
+    assert '"token": "[redacted]"' in (resps[0]["body"] or "")
     assert resps[0]["status"] == 200
+
+
+def test_recorder_response_body_is_redacted():
+    """A real capture leaked the live accessToken in the response sample —
+    response bodies must go through the same redaction as request bodies."""
+
+    class FakeResp:
+        url = "https://tseonlineapi.agah.com/api/v1/users/authenticate"
+        status = 200
+        headers = {"content-type": "application/json"}
+        request = FakeRequest(method="POST")
+
+        def text(self):
+            return json.dumps(
+                {"isSuccess": True,
+                 "data": {"accessToken": "eyJ-secret-live-token",
+                          "refreshToken": "Diol-secret",
+                          "userName": "salar9944",
+                          "price": 5920}}
+            )
+
+    rec = asa_capture.TrafficRecorder()
+    rec._on_response(FakeResp())
+    body = rec.records[0]["body"]
+    assert "eyJ-secret-live-token" not in body
+    assert "Diol-secret" not in body
+    assert "salar9944" not in body
+    assert '"price": 5920' in body  # schemas stay readable
 
 
 def test_records_from_har_keeps_order_payload_fields(tmp_path):
