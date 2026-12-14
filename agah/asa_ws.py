@@ -845,6 +845,95 @@ def collect_signed(isin: str, creds: dict, *, seconds: float = 5.0,
     raise AsaWsError("All push servers failed — " + " | ".join(errors))
 
 
+# ── price band (mdpThreshold) — strict parse, refuse on ambiguity ─
+def find_threshold_frame(frames: list[dict], isin: str):
+    """The payload text of the mdpThreshold.<isin> MSG frame, or None."""
+    want = f"mdpThreshold.{isin}"
+    for f in frames or []:
+        if f.get("kind") in ("MSG", "HMSG") and f.get("subject") == want:
+            return f.get("text") or ""
+    return None
+
+
+def _numbers_after_isin(text: str, isin: str) -> list:
+    """Candidate numeric fields that follow the ISIN token in a CSV-ish frame."""
+    parts = re.split(r"[;,\t|]", text)
+    idx = -1
+    for i, p in enumerate(parts):
+        if isin in p:
+            idx = i
+            break
+    out = []
+    for p in (parts[idx + 1:] if idx >= 0 else parts):
+        p = p.strip()
+        if re.fullmatch(r"-?\d+", p):
+            out.append(int(p))
+    return out
+
+
+def _first_numeric(data: dict, names: tuple) -> int | None:
+    for name in names:
+        v = data.get(name)
+        if isinstance(v, (int, float)) and v > 0:
+            return v
+    return None
+
+
+def parse_threshold(payload, isin: str) -> dict | None:
+    """Strict best-effort parse of an mdpThreshold frame → {"low","high","how"}.
+
+    Returns None unless exactly ONE plausible (low<high) adjacent numeric pair
+    exists after the ISIN (span within sane daily-band limits) — an
+    unconfirmed parse must NEVER become an order price. JSON frames are
+    matched by known field names. The layout gets pinned hard after the first
+    live dump; this safety-first parser refuses everything ambiguous."""
+    text = payload.decode("utf-8", "replace") if isinstance(payload, bytes) else (payload or "")
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            return None
+        if isinstance(data, dict):
+            low = _first_numeric(data, ("minAllowedPrice", "lowAllowedPrice",
+                                        "psGelStaMin", "minPrice", "low", "min"))
+            high = _first_numeric(data, ("maxAllowedPrice", "highAllowedPrice",
+                                         "psGelStaMax", "maxPrice", "high", "max"))
+            if low and high and 0 < low < high:
+                return {"low": int(low), "high": int(high), "how": "json-names"}
+        return None
+    nums = _numbers_after_isin(text, isin)
+    pairs = []
+    for i in range(len(nums) - 1):
+        lo, hi = nums[i], nums[i + 1]
+        if 0 < lo < hi and 1.0 < (hi / lo) <= 1.5:
+            pairs.append((lo, hi))
+    if len(pairs) == 1:
+        lo, hi = pairs[0]
+        return {"low": lo, "high": hi, "how": "isin-adjacent-pair"}
+    return None
+
+
+def fetch_band(isin: str, creds: dict, *, seconds: float = 8.0,
+               urls=None, ws_factory=None) -> dict:
+    """Live-fetch the daily price band over the signed push connection.
+
+    Returns {"low","high","how","raw","url"} — or raises AsaWsError, including
+    when the frame is unparseable: an unconfirmed band is never returned."""
+    out = collect_signed(isin, creds, seconds=seconds, urls=urls, ws_factory=ws_factory)
+    raw = find_threshold_frame(out["frames"], isin)
+    if raw is None:
+        raise AsaWsError(
+            f"No mdpThreshold.{isin} frame in {seconds:.0f}s — is the market "
+            "open? (the band pushes during market hours)")
+    parsed = parse_threshold(raw, isin)
+    if not parsed:
+        raise AsaWsError(
+            f"mdpThreshold frame not parseable yet (layout unpinned): {raw[:120]!r}")
+    parsed.update({"raw": raw[:300], "url": out["url"]})
+    return parsed
+
+
 # ── live capture (one command, no placeholders) ───────────────────
 def capture_live(seconds: float = 30.0, out_dir: str = "artifacts",
                  url: str = "https://online.agah.com/") -> str:

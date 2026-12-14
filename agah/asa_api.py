@@ -678,6 +678,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"push error: {e}")
             return 1
         print(json.dumps(dump, ensure_ascii=False, indent=2)[:14000])
+        raw = asa_ws.find_threshold_frame(dump.get("frames", []), args.isin)
+        if raw is not None:
+            parsed = asa_ws.parse_threshold(raw, args.isin)
+            if parsed:
+                print(f"PARSED BAND: low={parsed['low']} high={parsed['high']} ({parsed['how']})")
+                print("  ← COMPARE WITH دیده‌بان — confirm before using --price ceiling!")
+            else:
+                print(f"BAND FRAME (layout unpinned — pin from this!): {raw[:200]!r}")
+        else:
+            print(f"No mdpThreshold.{args.isin} frame (market closed?) — auth OK, retry during hours.")
         return 0
 
     client = AsaApiClient(

@@ -542,3 +542,46 @@ def test_collect_signed_requires_seed_and_jwt():
         asa_ws.collect_signed("IRO1NOVN0001", {"seed": None, "jwt": "x"})
     with pytest.raises(asa_ws.AsaWsError, match="no usable jwt/privateKey"):
         asa_ws.collect_signed("IRO1NOVN0001", {"seed": b"1" * 32, "jwt": None})
+
+
+# ── price band parse (strict — refuse ambiguity) ──────────────────────
+def test_parse_threshold_unique_pair_after_isin():
+    parsed = asa_ws.parse_threshold("1,IRO1NOVN0001,12000;13000;5669536;4750", "IRO1NOVN0001")
+    assert parsed == {"low": 12000, "high": 13000, "how": "isin-adjacent-pair"}
+    parsed = asa_ws.parse_threshold('{"psGelStaMin": 12000, "psGelStaMax": 13200}', "IRO1X")
+    assert parsed == {"low": 12000, "high": 13200, "how": "json-names"}
+
+
+def test_parse_threshold_refuses_ambiguous_or_missing():
+    assert asa_ws.parse_threshold("1,IRO1X,12000,13000,24000,26000", "IRO1X") is None  # 2 pairs
+    assert asa_ws.parse_threshold("1,IRO1X,13000,12000", "IRO1X") is None  # inverted
+    assert asa_ws.parse_threshold("garbage without isin", "IRO1X") is None
+    assert asa_ws.parse_threshold("{broken json", "IRO1X") is None
+    assert asa_ws.parse_threshold("1,IRO1X,12000,13000,5669536", "IRO1X") is not None
+
+
+def test_fetch_band_returns_parsed_band():
+    holder = {}
+
+    class _BandWs(_FakeWs):
+        def __init__(self):
+            super().__init__([
+                b'INFO {"server_id":"X","nonce":"n"}\r\n',
+                _msg("mdpThreshold.IRO1NOVN0001", b"1,IRO1NOVN0001,12000;13000"),
+            ])
+
+    def factory(url):
+        holder["ws"] = _BandWs()
+        return holder["ws"]
+
+    band = asa_ws.fetch_band("IRO1NOVN0001", {"jwt": "eyJh.b.c", "seed": bytes(range(32))},
+                             seconds=0.05, urls=["wss://fake/"], ws_factory=factory)
+    assert (band["low"], band["high"]) == (12000, 13000)
+    assert "12000" in band["raw"] and "13000" in band["raw"]
+
+
+def test_fetch_band_refuses_without_frame():
+    with pytest.raises(asa_ws.AsaWsError, match="No mdpThreshold"):
+        asa_ws.fetch_band("IRO1NOVN0001", {"jwt": "eyJh.b.c", "seed": bytes(range(32))},
+                          seconds=0.05, urls=["wss://fake/"],
+                          ws_factory=lambda url: _FakeWs([b'INFO {"server_id":"X","nonce":"n"}\r\n']))

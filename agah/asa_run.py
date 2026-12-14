@@ -82,6 +82,18 @@ def build_client(session_path: str = asa_api.SESSION_FILE) -> asa_api.AsaApiClie
     return asa_api.AsaApiClient(session["accessToken"], session["userIdentifier"], transport)
 
 
+def fetch_ceiling_band(client: asa_api.AsaApiClient, isin: str, *, seconds: float = 8.0) -> dict:
+    """Live price band via the signed push stream (fetch_band raises on doubt)."""
+    import asa_ws
+
+    pusher = client.push_nats()
+    creds = asa_ws.extract_pusher_creds(pusher if isinstance(pusher, (dict, list)) else {})
+    try:
+        return asa_ws.fetch_band(isin, creds, seconds=seconds)
+    except asa_ws.AsaWsError as e:
+        raise asa_flow.AsaFlowError(f"سقف قیمت قابل دریافت نبود: {e}") from e
+
+
 def run_buy(
     client: asa_api.AsaApiClient,
     *,
@@ -164,7 +176,8 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Run ONE Agah buy at a target time (see docs/asa-run_FA.md).")
     p.add_argument("--symbol", help="نماد فارسی (برای نمادهای داخل پرتفو)")
     p.add_argument("--isin", help="شناسهٔ ISIN/nscId نماد (مثل IRO1KSHJ0001)")
-    p.add_argument("--price", type=int, required=True, help="قیمت (ریال)")
+    p.add_argument("--price", required=True,
+                   help="قیمت (ریال) یا 'ceiling' برای سقف قیمت روز (دامنه مجاز) از جریان push")
     p.add_argument("--quantity", type=int, required=True, help="تعداد سهم")
     p.add_argument("--time", dest="target", help="ساعت ارسال — HH:MM:SS (پیش‌فرض: همین حالا)")
     p.add_argument("--session", default=asa_api.SESSION_FILE, help="فایل نشست (پیش‌فرض: asa-token.json)")
@@ -175,9 +188,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         target = parse_time(args.target) if args.target else None
         client = build_client(args.session)
+        price_arg = str(args.price).strip()
+        if price_arg.lower() == "ceiling":
+            isin_for_band = (args.isin or "").strip()
+            if not isin_for_band:
+                isin_for_band = client.resolve_nscid((args.symbol or "").strip())
+            band = fetch_ceiling_band(client, isin_for_band)
+            price = int(band["high"])
+            print(f"ceiling band for {isin_for_band}: {band['low']}..{band['high']} "
+                  f"({band['how']})  ← COMPARE WITH دیده‌بان!")
+            logger.info("ceiling price = %d (band %d..%d)", price, band["low"], band["high"])
+        else:
+            price = int(price_arg)
         if args.dry_run:
             prepared = asa_flow.prepare_order(
-                symbol=args.symbol, isin=args.isin, price=args.price,
+                symbol=args.symbol, isin=args.isin, price=price,
                 quantity=args.quantity, client=client,
             )
             print(f"DRY-RUN — plan only, nothing is sent.\n  {prepared}"
@@ -186,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         report = run_buy(
             client, isin=args.isin, symbol=args.symbol,
-            price=args.price, quantity=args.quantity, target=target,
+            price=price, quantity=args.quantity, target=target,
         )
     except (asa_flow.AsaFlowError, asa_api.AsaApiError, ValueError) as e:
         print(f"❌ {e}")
