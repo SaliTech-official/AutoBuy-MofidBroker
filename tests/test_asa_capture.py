@@ -222,6 +222,79 @@ def test_generate_report_empty_gate_warns(tmp_path):
     assert "Nothing was swallowed in-page" in text
 
 
+# ── HAR fallback ────────────────────────────────────────
+def test_records_from_har_redacts_and_normalizes(tmp_path):
+    har = {
+        "log": {
+            "entries": [
+                {
+                    "startedDateTime": "2026-12-12T08:00:00.000Z",
+                    "request": {
+                        "method": "POST",
+                        "url": "https://tseonlineapi.agah.com/api/v1/login",
+                        "headers": [
+                            {"name": "Authorization", "value": "Bearer secret-token-123456"},
+                            {"name": "Accept", "value": "application/json"},
+                        ],
+                        "postData": {"mimeType": "application/json",
+                                     "text": '{"userName": "1234", "password": "hunter2"}'},
+                    },
+                    "response": {
+                        "status": 200,
+                        "content": {"mimeType": "application/json", "text": '{"token": "abc"}'},
+                    },
+                },
+                {  # static asset — must be skipped
+                    "startedDateTime": "2026-12-12T08:00:01.000Z",
+                    "request": {"method": "GET", "url": "https://online.agah.com/img/logo.png",
+                                "headers": []},
+                    "response": {"status": 200,
+                                 "content": {"mimeType": "image/png", "text": "AAAA"}},
+                },
+            ]
+        }
+    }
+    p = tmp_path / "cap.har"
+    p.write_text(json.dumps(har), encoding="utf-8")
+
+    records = asa_capture.records_from_har(str(p))
+    reqs = [r for r in records if r["type"] == "request"]
+    resps = [r for r in records if r["type"] == "response"]
+
+    assert len(reqs) == 1 and len(resps) == 1  # the .png entry was skipped
+    blob = json.dumps(records, ensure_ascii=False)
+    assert "hunter2" not in blob
+    assert "secret-token-123456" not in blob
+    assert "[redacted]" in reqs[0]["body"]
+    assert '"token": "abc"' in (resps[0]["body"] or "")
+    assert resps[0]["status"] == 200
+
+
+def test_records_from_har_keeps_order_payload_fields(tmp_path):
+    har = {
+        "log": {
+            "entries": [{
+                "startedDateTime": "2026-12-12T08:45:00.000Z",
+                "request": {
+                    "method": "POST",
+                    "url": "https://tseonlineapi.agah.com/api/v1/order",
+                    "headers": [],
+                    "postData": {"mimeType": "application/json",
+                                 "text": '{"price": 5920, "quantity": 1000, "isin": "IRO1FOLD0001"}'},
+                },
+                "response": {"status": 0, "content": {}},  # blocked by DevTools
+            }]
+        }
+    }
+    p = tmp_path / "order.har"
+    p.write_text(json.dumps(har), encoding="utf-8")
+    records = asa_capture.records_from_har(str(p))
+    req = [r for r in records if r["type"] == "request"][0]
+    assert req["method"] == "POST"
+    body = json.loads(req["body"])
+    assert body["price"] == 5920 and body["quantity"] == 1000
+
+
 # ── locators ────────────────────────────────────────────
 def test_locators_asa_shape():
     for name in ("LOGIN_USER_INPUT", "LOGIN_PASS_INPUT", "LOGIN_CAPTCHA_INPUT",
