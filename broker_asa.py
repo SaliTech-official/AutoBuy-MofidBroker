@@ -65,6 +65,9 @@ def _fill_first(page, selectors, value: str) -> bool:
 def login(page, session_path: str = asa_api.SESSION_FILE) -> dict:
     """Fill optional AGAH_USER/AGAH_PASS, wait for the operator to finish
     login (captcha/SMS), then capture and cache the session tokens."""
+    # Register the harvester BEFORE any waiting: the authenticate response
+    # fires while wait_for_url is inside Playwright and would be missed.
+    found = asa_api.watch_session(page)
     user = os.environ.get("AGAH_USER", "").strip()
     password = os.environ.get("AGAH_PASS", "").strip()
     if user and password:
@@ -75,7 +78,13 @@ def login(page, session_path: str = asa_api.SESSION_FILE) -> dict:
         logger.info("AGAH_USER/AGAH_PASS not set — the operator types credentials by hand.")
     logger.info("Waiting for the dashboard (URL containing %r) …", locators_asa.LOGIN_SUCCESS_URL_HINT)
     page.wait_for_url(re.compile(re.escape(locators_asa.LOGIN_SUCCESS_URL_HINT)), timeout=180_000)
-    session = asa_api.extract_asa_session(page, timeout=30.0)
+    # Already-logged-in profiles never call users/authenticate — force one
+    # authed navigation so the harvester sees the token headers.
+    try:
+        page.goto(asa_api.WEB_ORIGIN + "/auth/portfolio/asset", wait_until="domcontentloaded")
+    except Exception:  # noqa: BLE001 — capture may still succeed
+        pass
+    session = asa_api.wait_session(found, page, timeout=30.0)
     asa_api.save_session(session, session_path)
     logger.info("Session captured and cached to %s.", session_path)
     return session
@@ -97,7 +106,10 @@ def login_interactive(session_path: str = asa_api.SESSION_FILE) -> dict:
             page.goto(asa_api.WEB_ORIGIN + "/login", wait_until="domcontentloaded")
             return login(page, session_path=session_path)
         finally:
-            context.close()
+            try:
+                context.close()
+            except Exception:  # noqa: BLE001 — window may already be closed
+                pass
 
 
 # ── Broker clock ──────────────────────────────────────────────────

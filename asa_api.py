@@ -187,15 +187,20 @@ def load_session(path: str = SESSION_FILE) -> dict | None:
     return session
 
 
-def extract_asa_session(page, timeout: float = 20.0) -> dict:
+def watch_session(page) -> dict:
     """
-    Harvest {accessToken, refreshToken, userIdentifier} from a live AsaTrader
-    page — the login body is JS-encrypted client-side (captcha + deviceInfo +
-    nonce), so we capture tokens instead of re-implementing the crypto.
+    Register token-capture listeners on a live AsaTrader page and return a
+    mutable dict filled asynchronously by page events.
 
-    Listens for the ``users/authenticate`` response (full token pair) and
-    falls back to the ``authorization``/``useridentifier`` request headers of
-    any tseonlineapi call (profile already logged in → accessToken only).
+    Register EARLY (before waiting on the UI): the sync Playwright API only
+    dispatches queued events while Python is inside a Playwright call, so
+    anything that fires before registration is lost. The login body is
+    JS-encrypted client-side (captcha + deviceInfo + nonce), so we capture
+    tokens instead of re-implementing the crypto.
+
+    Captures the ``users/authenticate`` response (full token pair) and falls
+    back to the ``authorization``/``useridentifier`` request headers of any
+    tseonlineapi call (profile already logged in → accessToken only).
     """
     found: dict = {}
 
@@ -226,6 +231,17 @@ def extract_asa_session(page, timeout: float = 20.0) -> dict:
 
     page.on("response", _on_response)
     page.on("request", _on_request)
+    return found
+
+
+def wait_session(found: dict, page, timeout: float = 30.0) -> dict:
+    """
+    Block until both tokens appear in `found`, then return the session dict.
+
+    Pumps the sync-API event queue with ``page.wait_for_timeout()`` — a plain
+    ``time.sleep()`` here would starve the dispatcher and the listeners would
+    never fire (regression test: test_session_events_dispatch_only_when_pumped).
+    """
     end = time.time() + timeout
     while time.time() < end:
         if found.get("accessToken") and found.get("userIdentifier"):
@@ -234,11 +250,20 @@ def extract_asa_session(page, timeout: float = 20.0) -> dict:
                 "refreshToken": found.get("refreshToken"),
                 "userIdentifier": found["userIdentifier"],
             }
-        time.sleep(0.25)
+        try:
+            page.wait_for_timeout(250)
+        except Exception as e:
+            raise AsaApiError(f"Browser closed during session capture: {e}") from e
     raise AsaApiError(
         "No AsaTrader token captured from the page within "
         f"{timeout:.0f}s — is the dashboard logged in?"
     )
+
+
+def extract_asa_session(page, timeout: float = 30.0) -> dict:
+    """watch_session + wait_session in one call (see wait_session for why
+    this must pump Playwright calls instead of sleeping)."""
+    return wait_session(watch_session(page), page, timeout=timeout)
 
 
 # ── Client ────────────────────────────────────────────────────────
@@ -509,7 +534,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "login":
         from broker_asa import login_interactive  # local import — avoids a module cycle
 
-        session = login_interactive(session_path=args.session)
+        try:
+            session = login_interactive(session_path=args.session)
+        except Exception as e:  # noqa: BLE001 — friendly CLI errors
+            print(f"Login failed: {e}")
+            if "Executable doesn't exist" in str(e) or "playwright install" in str(e):
+                print("Playwright browsers are missing — run once:  python -m playwright install chromium")
+            return 1
         print(f"OK — session cached to {args.session} (keep this file private).")
         print(f"userIdentifier captured: {'yes' if session.get('userIdentifier') else 'NO'}")
         return 0

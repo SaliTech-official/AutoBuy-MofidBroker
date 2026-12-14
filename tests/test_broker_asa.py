@@ -160,3 +160,50 @@ def test_verify_order_requires_baseline_growth():
         baseline=[row], attempts=1, sleep_fn=lambda s: None,
     )
     assert got is None
+
+
+# ── login flow (fake page — events dispatch only on Playwright calls) ──
+class _LoginFakePage:
+    def __init__(self):
+        self._handlers = []
+        self.navigations = []
+
+    def on(self, event, cb):
+        self._handlers.append((event, cb))
+
+    def _pump(self):
+        handlers, self._handlers = self._handlers, []
+        for event, cb in handlers:
+            if event == "request":
+                cb(_AuthedReq())
+
+    def wait_for_url(self, *_a, **_k):
+        self._pump()
+
+    def goto(self, url, **_k):
+        self.navigations.append(url)
+        self._pump()
+
+    def wait_for_timeout(self, _ms):
+        self._pump()
+
+    def locator(self, _sel):
+        raise AssertionError("no credential fill expected when AGAH_USER is unset")
+
+
+class _AuthedReq:
+    url = "https://tseonlineapi.agah.com/api/v1/portfolio"
+    headers = {"authorization": "Bearer TOK123", "useridentifier": "UID456"}
+
+
+def test_login_saves_session_and_forces_authed_navigation(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGAH_USER", raising=False)
+    monkeypatch.delenv("AGAH_PASS", raising=False)
+    path = str(tmp_path / "asa-token.json")
+    page = _LoginFakePage()
+    session = broker_asa.login(page, session_path=path)
+    assert session == {"accessToken": "TOK123", "refreshToken": None, "userIdentifier": "UID456"}
+    assert asa_api.load_session(path) == session
+    # the forced navigation gives an already-logged-in profile a chance to
+    # expose its token headers
+    assert any("/auth/" in u for u in page.navigations)
