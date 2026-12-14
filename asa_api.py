@@ -367,6 +367,47 @@ class AsaApiClient:
     def trades_today(self) -> dict | list:
         return self._request("GET", "/api/v1/trades/today")
 
+    # ── portfolio helpers (schema captured 2026-12-15) ────
+    @staticmethod
+    def _portfolio_rows(data) -> list[dict]:
+        """The portfolio payload is {"data": [rows…]} (same nesting as the
+        orders list); also accept a bare list."""
+        if isinstance(data, dict):
+            rows = data.get("data")
+            return rows if isinstance(rows, list) else []
+        return data if isinstance(data, list) else []
+
+    def portfolio_symbols(self) -> dict:
+        """Map holding symbol name → instrumentNscid.
+
+        Portfolio rows carry BOTH ``securityIsin`` (an internal variant, e.g.
+        IRO1NOVN0005) and ``instrumentNscid`` (e.g. IRO1NOVN0001). Orders
+        (POST /api/v1/order ``nscId``), the orders list and the WS market-data
+        topics all use the ``instrumentNscid`` value — the standard ISIN you
+        see on tsetmc. Never send ``securityIsin`` as nscId.
+        """
+        out = {}
+        for row in self._portfolio_rows(self.portfolio()):
+            if isinstance(row, dict):
+                title = (row.get("securityTitle") or "").strip()
+                nsc = row.get("instrumentNscid")
+                if title and nsc:
+                    out[title] = nsc
+        return out
+
+    def resolve_nscid(self, name: str) -> str:
+        """Symbol name → instrumentNscid via the holdings list."""
+        target = (name or "").strip()
+        if not target:
+            raise AsaApiError("Empty symbol name.")
+        syms = self.portfolio_symbols()
+        if target in syms:
+            return syms[target]
+        raise AsaApiError(
+            f"Symbol {name!r} is not in the portfolio holdings — pass its ISIN "
+            "(instrumentNscid, e.g. IRO1KSHJ0001) explicitly in the row."
+        )
+
     # ── orders (reads) ───────────────────────────────────
     def list_orders(self, start_row: int = 0, end_row: int = 25) -> list[dict]:
         """GET /api/v1/order?query.startRow=…  — the captured orders query."""

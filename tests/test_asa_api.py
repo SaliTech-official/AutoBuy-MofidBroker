@@ -291,3 +291,42 @@ def test_redact_masks_tokens_and_passwords():
     assert out["nested"]["password"] == "[redacted]"
     assert out["rows"][0]["refreshToken"] == "[redacted]"
     assert out["userIdentifier"] == "uid"
+
+
+# ── portfolio schema (captured 2026-12-15) ────────────────────────
+_PORTFOLIO_ROWS = [
+    {"id": "aafee736", "securityId": 35, "securityTitle": "فملی",
+     "securityIsin": "IRO1MSMI0000", "instrumentNscid": "IRO1MSMI0001",
+     "numberOfShares": 10380, "calculatedTodayPrice": 28210.0,
+     "instrumentStateCode": "A", "isSecurityActive": True},
+    {"id": "38d5f1c3", "securityId": 904, "securityTitle": "ونوین",
+     "securityIsin": "IRO1NOVN0005", "instrumentNscid": "IRO1NOVN0001",
+     "numberOfShares": 120000, "calculatedTodayPrice": 4830.0,
+     "instrumentStateCode": "A", "isSecurityActive": True},
+]
+
+
+def _portfolio_client():
+    # The captured payload nests rows under data.data (like the orders list).
+    body = json.dumps({"isSuccess": True, "errorCode": -1,
+                       "data": {"data": _PORTFOLIO_ROWS}}, ensure_ascii=False)
+    return make_client({("GET", "/api/v1/portfolio"): (200, body)})
+
+
+def test_portfolio_symbols_maps_titles_to_instrument_nscid():
+    syms = _portfolio_client().portfolio_symbols()
+    # nscId sent with orders = instrumentNscid, NOT securityIsin
+    assert syms == {"فملی": "IRO1MSMI0001", "ونوین": "IRO1NOVN0001"}
+
+
+def test_resolve_nscid_hit_and_miss():
+    c = _portfolio_client()
+    assert c.resolve_nscid("فملی") == "IRO1MSMI0001"
+    with pytest.raises(AsaApiError, match="not in the portfolio holdings"):
+        c.resolve_nscid("خودرو")
+
+
+def test_portfolio_symbols_handles_bare_list_response():
+    body = json.dumps(_PORTFOLIO_ROWS, ensure_ascii=False)
+    c = make_client({("GET", "/api/v1/portfolio"): (200, body)})
+    assert c.portfolio_symbols()["ونوین"] == "IRO1NOVN0001"
