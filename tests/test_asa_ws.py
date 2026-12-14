@@ -473,10 +473,12 @@ def test_extract_pusher_creds_shapes():
 
     # 1) separate fields: base64 seed + jwt-shaped token + U-nkey
     creds = asa_ws.extract_pusher_creds(
-        {"privateKey": seed32, "token": jwt, "userNkey": "U" + "A" * 54})
+        {"privateKey": seed32, "token": jwt, "userNkey": "U" + "A" * 54,
+         "urls": ["wss://npush101.agah.ir/"]})
     assert creds["jwt"] == jwt
     assert creds["nkey"] == "U" + "A" * 54
     assert creds["seed"] == seed_bytes
+    assert creds["urls"] == ["wss://npush101.agah.ir/"]  # official cluster list
     kinds = {s["path"]: s["kind"] for s in creds["shape"]}
     assert kinds["privateKey"] == "seed-bytes(1 cand)" and kinds["token"] == "jwt"
 
@@ -527,6 +529,7 @@ def test_collect_signed_signs_info_nonce():
     connect_line = holder["ws"].sent[0]
     fields = json.loads(connect_line[connect_line.find("{"):].strip())
     assert fields["jwt"] == "eyJhbGci.eyJzdWIiOiJ4In0.c2ln" and fields["nkey"] == "UFAKE"
+    assert fields["headers"] is True  # NATS: no_responders requires headers support
     sig = fields["sig"]
     sig_bytes = base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4))
     sk.verify_key.verify(nonce.encode("utf-8"), sig_bytes)  # raises if bad
