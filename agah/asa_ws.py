@@ -5,13 +5,19 @@ the daily price band (سقف/کف قیمت) — and DUMP them so the exact frame
 layout can be pinned against real data. Everything here is READ-ONLY: we
 only SUBscribe, never PUBLISH.
 
-Protocol facts (from the 2026-12-14 capture): the server is plain NATS 2.11
-(``INFO`` with ``auth_required: true``); the client sends ``CONNECT`` with a
-short-lived JWT, ``PING``, then ``SUB <topic> <sid>`` lines. The NATS JWT is
-best identified as ``accessToken2`` from the login response (8-hour expiry,
-``tags: [uaId]`` — matches the captured CONNECT token). If a server frame
-does not follow the standard NATS text framing it is preserved as a raw
-hex/text dump — that dump is the ground truth for the parser.
+Protocol facts (from the 2026-12 capture): the server is plain NATS 2.11
+(``INFO`` with ``auth_required: true``); the client sends ``CONNECT`` +
+``SUB <topic> <sid>`` lines. A plain ``{"jwt": accessToken2}`` CONNECT gets
+``-ERR 'Authorization Violation'`` live — so the auth shape is NOT plain
+user-JWT (which would also need a signed nonce PONG a browser cannot make).
+``probe_auth`` therefore tries a MATRIX of auth shapes (auth_token / token /
+jwt / user+pass / upgrade-header) with every token from the login response,
+and ``auth-check`` compares the REAL app's captured CONNECT against the
+cached session — match results only, never values.
+
+If a server frame does not follow the standard NATS text framing it is
+preserved as a raw hex/text dump — that dump is the ground truth for the
+parser.
 """
 
 from __future__ import annotations
@@ -107,37 +113,66 @@ def _raw_record(leftover: bytes) -> dict:
     }
 
 
-def _default_ws_factory(url: str):
+def _default_ws_factory(url: str, headers=None):
     import websocket  # lazy — websocket-client package
 
-    ws = websocket.create_connection(url, timeout=1.0)
-    return ws
+    kwargs = {"timeout": 1.0}
+    if headers:
+        kwargs["header"] = [f"{k}: {v}" for k, v in headers.items()]
+    return websocket.create_connection(url, **kwargs)
 
 
-def collect(isin: str, nats_jwt: str, *, seconds: float = 5.0,
-            urls=None, ws_factory=None) -> dict:
-    """SUBscribe to the symbol's market topics for `seconds` and dump frames.
+def auth_variants(tokens: dict) -> list[tuple[str, dict, dict]]:
+    """CONNECT-auth shapes to try, most likely first.
 
-    Returns {"url", "topics", "frames": [...], "error": None} — frames carry
-    subject + text + hex, or a "raw" record when the framing is unknown.
+    Returns (name, connect_fields, upgrade_headers). The same token can be
+    accepted as a bearer (``auth_token``) by an auth-callout server even when
+    user-JWT auth (``jwt``) rejects it — live proof: a plain ``{"jwt": ...}``
+    CONNECT gets 'Authorization Violation'.
     """
-    if not nats_jwt:
-        raise AsaWsError("Empty NATS JWT (accessToken2) — re-login needed.")
-    topics = [t.format(isin=isin) for t in TOPIC_TEMPLATES]
-    errors = []
-    for url in (urls or PUSH_URLS):
+    t2 = tokens.get("accessToken2") or ""
+    at = tokens.get("accessToken") or ""
+    rt = tokens.get("refreshToken") or ""
+    uid = str(tokens.get("userIdentifier") or "")
+    out: list[tuple[str, dict, dict]] = []
+
+    def add(name, fields, headers=None):
+        fields = dict(fields)
+        headers = dict(headers or {})
+        values = list(fields.values()) + list(headers.values())
+        if not values or not all(values):
+            return  # a token we do not have — skip the variant
+        out.append((name, fields, headers))
+
+    # bearer-style first (how the SPA treats these tokens on REST)
+    add("auth_token-accessToken2", {"auth_token": t2})
+    add("token-accessToken2", {"token": t2})
+    add("jwt-accessToken2", {"jwt": t2})
+    if uid:
+        add("userpass-uid-accessToken2", {"user": uid, "pass": t2})
+    add("header-bearer-accessToken2", {}, {"Authorization": ("Bearer " + t2) if t2 else ""})
+    add("auth_token-accessToken", {"auth_token": at})
+    add("jwt-accessToken", {"jwt": at})
+    add("auth_token-refreshToken", {"auth_token": rt})
+    add("jwt-refreshToken", {"jwt": rt})
+    return out
+
+
+def _open_ws(ws_factory, url: str, headers: dict):
+    if headers:
         try:
-            return _collect_one(url, topics, nats_jwt, seconds, ws_factory)
-        except Exception as e:  # noqa: BLE001 — try the next cluster node
-            errors.append(f"{url}: {e.__class__.__name__}: {e}")
-    raise AsaWsError("All push servers failed — " + " | ".join(errors))
+            return ws_factory(url, headers=headers)
+        except TypeError:
+            pass  # simple factory (tests) — header auth degrades, server will -ERR
+    return ws_factory(url)
 
 
-def _collect_one(url: str, topics: list[str], nats_jwt: str,
+def _collect_one(url: str, topics: list[str], fields: dict, headers: dict,
                  seconds: float, ws_factory) -> dict:
     factory = ws_factory or _default_ws_factory
-    ws = factory(url)
+    ws = _open_ws(factory, url, headers)
     frames: list[dict] = []
+    rejected = False
     try:
         info = ws.recv()
         if isinstance(info, bytes):
@@ -145,7 +180,8 @@ def _collect_one(url: str, topics: list[str], nats_jwt: str,
         if not str(info).startswith("INFO"):
             frames.append({"kind": "pre-info", "subject": "", "text": str(info)[:500], "hex": ""})
         connect = {"verbose": False, "pedantic": False, "protocol": 1,
-                   "no_responders": True, "jwt": nats_jwt}
+                   "no_responders": True}
+        connect.update(fields)
         ws.send("CONNECT " + json.dumps(connect) + "\r\n")
         ws.send("PING\r\n")
         for sid, topic in enumerate(topics, 1):
@@ -167,11 +203,201 @@ def _collect_one(url: str, topics: list[str], nats_jwt: str,
                     ws.send("PONG\r\n")
                     continue
                 frames.append(_frame_record(kind, subject, payload))
-        if buffer:
+                if kind == "-ERR":
+                    rejected = True
+            if rejected:
+                break  # auth refused — no point listening further
+        if buffer and not rejected:
             frames.append(_raw_record(buffer))
     finally:
         try:
             ws.close()
         except Exception:  # noqa: BLE001
             pass
-    return {"url": url, "topics": topics, "frames": frames, "error": None}
+    return {"url": url, "topics": topics, "frames": frames,
+            "error": None, "rejected": rejected}
+
+
+def collect(isin: str, nats_jwt: str, *, seconds: float = 5.0,
+            urls=None, ws_factory=None) -> dict:
+    """SUBscribe to the symbol's market topics for `seconds` and dump frames.
+
+    Returns {"url", "topics", "frames": [...], "error": None} — frames carry
+    subject + text + hex, or a "raw" record when the framing is unknown.
+    """
+    if not nats_jwt:
+        raise AsaWsError("Empty NATS JWT (accessToken2) — re-login needed.")
+    topics = [t.format(isin=isin) for t in TOPIC_TEMPLATES]
+    errors = []
+    for url in (urls or PUSH_URLS):
+        try:
+            out = _collect_one(url, topics, {"jwt": nats_jwt}, {}, seconds, ws_factory)
+            out.pop("rejected", None)
+            return out
+        except Exception as e:  # noqa: BLE001 — try the next cluster node
+            errors.append(f"{url}: {e.__class__.__name__}: {e}")
+    raise AsaWsError("All push servers failed — " + " | ".join(errors))
+
+
+def probe_auth(isin: str, tokens: dict, *, seconds: float = 5.0,
+               urls=None, ws_factory=None) -> dict:
+    """Try every auth shape until one CONNECT is accepted; dump its frames.
+
+    Returns {"accepted": variant_name, "attempts": [...], "url", "dump"}.
+    Raises AsaWsError when every variant gets -ERR (the attempts list says
+    exactly what happened) — an unconfirmed auth is never reported as ok.
+    """
+    variants = auth_variants(tokens)
+    if not variants:
+        raise AsaWsError("No tokens in the session — run: python agah/asa_api.py login")
+    topics = [t.format(isin=isin) for t in TOPIC_TEMPLATES]
+    attempts: list[dict] = []
+    node_errors: list[str] = []
+    for url in (urls or PUSH_URLS):
+        for name, fields, headers in variants:
+            try:
+                out = _collect_one(url, topics, fields, headers, seconds, ws_factory)
+            except Exception as e:  # noqa: BLE001 — node-level failure → next node
+                node_errors.append(f"{url}: {e.__class__.__name__}: {e}")
+                break
+            rejected = out.pop("rejected", False)
+            attempts.append({
+                "variant": name,
+                "result": "REJECTED (-ERR)" if rejected else f"ok ({len(out['frames'])} frames)",
+            })
+            if not rejected:
+                return {"accepted": name, "attempts": attempts, "url": url, "dump": out}
+    detail = " | ".join(f"{a['variant']}: {a['result']}" for a in attempts)
+    if node_errors:
+        detail += " || nodes: " + " | ".join(node_errors)
+    raise AsaWsError("No auth variant accepted — " + detail)
+
+
+# ── auth-check: compare the real app's CONNECT with the session ───
+def auth_check(capture_path: str, session: dict) -> dict:
+    """Match the captured CONNECT auth fields against cached session tokens.
+
+    Reads an asa_capture ndjson (ws-sent/ws-recv records), pulls the CONNECT
+    payload of the REAL client, and reports which session token (if any) it
+    equals. Booleans and key names only — token values are never returned.
+    """
+    connects, pongs = [], []
+    challenge = False
+    with open(capture_path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            rtype = rec.get("type", "")
+            payload = rec.get("payload") or ""
+            if rtype == "ws-sent" and payload.lstrip().startswith("CONNECT"):
+                connects.append(payload)
+            elif rtype == "ws-sent" and payload.startswith("PONG") and len(payload.strip()) > 4:
+                pongs.append(payload)
+            elif rtype == "ws-recv" and payload.startswith("PING") and len(payload.strip()) > 4:
+                challenge = True  # PING <nonce> — challenge-response auth
+
+    report = {
+        "capture": capture_path,
+        "connect_found": bool(connects),
+        "connect_truncated": False,
+        "connect_keys": [],
+        "matches": [],
+        "matches_by_prefix": [],
+        "server_challenge_nonce": challenge,
+        "pong_carried_signature": bool(pongs),
+        "note": "",
+    }
+    if not connects:
+        report["note"] = ("No CONNECT frame in the capture — open the site with the "
+                          "asa_capture recorder while the push server connects.")
+        return report
+
+    raw = connects[0]
+    start = raw.find("{")
+    parsed = None
+    if start >= 0:
+        try:
+            parsed = json.loads(raw[start:])
+        except ValueError:
+            report["connect_truncated"] = True
+            # salvage partial JSON keys for prefix matching
+            parsed = _partial_json_scalars(raw[start:])
+            report["note"] = ("CONNECT frame was truncated in the capture — re-run "
+                              "asa_capture (payload cap raised) for a full compare.")
+    if not parsed:
+        report["note"] = "CONNECT frame had no parseable JSON body."
+        return report
+
+    report["connect_keys"] = sorted(k for k in parsed if parsed.get(k))
+    fields = {k: v for k, v in parsed.items()
+              if isinstance(v, str) and v and k not in ("name", "lang", "version", "echo")}
+    for ckey, cval in fields.items():
+        for skey, sval in (session or {}).items():
+            if not isinstance(sval, str) or not sval:
+                continue
+            if cval == sval:
+                report["matches"].append({"connect_key": ckey, "session_key": skey})
+            elif report["connect_truncated"] and sval.startswith(cval):
+                report["matches_by_prefix"].append({"connect_key": ckey, "session_key": skey})
+    return report
+
+
+def _partial_json_scalars(text: str) -> dict:
+    """Extract `"key": "value"` pairs from truncated/invalid JSON."""
+    import re
+
+    out = {}
+    # trailing quote optional — the capture may cut the value mid-string
+    for m in re.finditer(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"([^"]*)', text):
+        out[m.group(1)] = m.group(2)
+    return out
+
+
+# ── CLI ───────────────────────────────────────────────────────────
+def main(argv=None) -> int:
+    import argparse
+
+    p = argparse.ArgumentParser(description="Agah push-server (NATS) probe — READ-ONLY.")
+    p.add_argument("cmd", choices=["probe", "auth-check"])
+    p.add_argument("--isin", help="probe: the symbol's ISIN (e.g. IRO1NOVN0001)")
+    p.add_argument("--seconds", type=float, default=5.0, help="probe: listen time per variant (default 5)")
+    p.add_argument("--session", default="asa-token.json", help="session cache file")
+    p.add_argument("--capture", help="auth-check: the asa_capture ndjson with WS frames")
+    args = p.parse_args(argv)
+
+    if args.cmd == "auth-check":
+        if not args.capture:
+            print("auth-check needs --capture <asa-network-*.ndjson>")
+            return 2
+        try:
+            with open(args.session, encoding="utf-8") as f:
+                session = json.load(f)
+        except (OSError, ValueError):
+            session = {}
+        report = auth_check(args.capture, session)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    if not args.isin:
+        print("probe needs --isin (e.g. --isin IRO1NOVN0001)")
+        return 2
+    try:
+        with open(args.session, encoding="utf-8") as f:
+            session = json.load(f)
+    except (OSError, ValueError):
+        session = {}
+    tokens = {k: session.get(k) for k in
+              ("accessToken2", "accessToken", "refreshToken", "userIdentifier")}
+    try:
+        report = probe_auth(args.isin, tokens, seconds=args.seconds)
+    except AsaWsError as e:
+        print(f"push error: {e}")
+        return 1
+    print(json.dumps(report, ensure_ascii=False, indent=2)[:14000])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

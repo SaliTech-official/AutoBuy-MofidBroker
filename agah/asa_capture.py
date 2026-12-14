@@ -229,7 +229,7 @@ class TrafficRecorder:
                         "ts": datetime.now().isoformat(timespec="milliseconds"),
                         "type": f"ws-{direction}",
                         "url": ws.url,
-                        "payload": _truncate(payload)[:500],
+                        "payload": _truncate(payload)[:4000],
                     }
                 )
 

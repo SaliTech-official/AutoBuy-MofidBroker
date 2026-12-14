@@ -610,19 +610,18 @@ def main(argv: list[str] | None = None) -> int:
         if not args.isin:
             print("band needs --isin (e.g. --isin IRO1KSHJ0001)")
             return 2
-        nats_jwt = session.get("accessToken2")
-        if not nats_jwt:
-            print("This session has no accessToken2 (push token) — run login again: "
-                  "python agah/asa_api.py login")
-            return 4
         import asa_ws
 
+        tokens = {k: session.get(k) for k in
+                  ("accessToken2", "accessToken", "refreshToken", "userIdentifier")}
+        if not tokens.get("accessToken2"):
+            print("note: no accessToken2 in this session — trying the other tokens anyway.")
         try:
-            dump = asa_ws.collect(args.isin, nats_jwt, seconds=args.seconds)
+            report = asa_ws.probe_auth(args.isin, tokens, seconds=args.seconds)
         except asa_ws.AsaWsError as e:
             print(f"push error: {e}")
             return 1
-        print(json.dumps(dump, ensure_ascii=False, indent=2)[:12000])
+        print(json.dumps(report, ensure_ascii=False, indent=2)[:14000])
         return 0
 
     client = AsaApiClient(

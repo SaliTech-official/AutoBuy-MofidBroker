@@ -111,3 +111,107 @@ def test_collect_tries_next_node_on_failure():
     out = asa_ws.collect("IRO1KSHJ0001", "j", seconds=0.01,
                          urls=["wss://npush101/", "wss://npush102/"], ws_factory=factory)
     assert out["url"] == "wss://npush102/" and len(calls) == 2
+
+
+# ── auth matrix (the live failure: {"jwt": ...} → Authorization Violation) ──
+def test_auth_variants_cover_bearer_and_jwt_shapes():
+    v = asa_ws.auth_variants({"accessToken2": "T2", "accessToken": "AT",
+                              "refreshToken": "RT", "userIdentifier": "U1"})
+    names = [n for n, _, _ in v]
+    assert names[0] == "auth_token-accessToken2"  # bearer first — jwt-only fails live
+    assert "jwt-accessToken2" in names
+    assert ("userpass-uid-accessToken2", {"user": "U1", "pass": "T2"}, {}) in v
+    assert ("header-bearer-accessToken2", {},
+            {"Authorization": "Bearer T2"}) in v
+    # missing tokens produce no variants
+    assert asa_ws.auth_variants({}) == []
+
+
+class _MatrixWs(_FakeWs):
+    """INFO first; -ERR for any CONNECT except the `accept_field` one."""
+
+    def __init__(self, accept_field):
+        super().__init__([b"INFO {}\r\n"])
+        self._accept = accept_field
+
+    def send(self, data):
+        self.sent.append(data)
+        if data.startswith("CONNECT"):
+            if self._accept in data:
+                self._frames.append(
+                    _msg("mdpThreshold.IRO1NOVN0001", b"1,IRO1NOVN0001,13000,12000"))
+            else:
+                self._frames.append(b"-ERR 'Authorization Violation'\r\n")
+
+
+def test_probe_auth_accepts_working_variant_and_reports_attempts():
+    # a FRESH connection per attempt — like the real probe
+    rep = asa_ws.probe_auth("IRO1NOVN0001",
+                            {"accessToken2": "T2", "accessToken": "AT"},
+                            seconds=0.05, urls=["wss://fake/"],
+                            ws_factory=lambda url: _MatrixWs(accept_field='"token"'))
+    assert rep["accepted"] == "token-accessToken2"
+    assert rep["attempts"][0]["result"].startswith("REJECTED")
+    assert rep["attempts"][1]["result"].startswith("ok")
+    kinds = [f["kind"] for f in rep["dump"]["frames"]]
+    assert "MSG" in kinds and "-ERR" not in kinds
+
+
+def test_probe_auth_reports_all_rejected():
+    with pytest.raises(asa_ws.AsaWsError, match="No auth variant accepted") as ei:
+        asa_ws.probe_auth("IRO1NOVN0001", {"accessToken2": "T2"}, seconds=0.05,
+                          urls=["wss://fake/"],
+                          ws_factory=lambda url: _MatrixWs(accept_field='"never-matches"'))
+    msg = str(ei.value)
+    assert "auth_token-accessToken2: REJECTED" in msg
+    assert "jwt-accessToken2: REJECTED" in msg
+
+
+# ── auth-check: which token does the REAL app send? ───────────────
+def _ws_line(rtype, payload):
+    return json.dumps({"ts": "x", "type": rtype,
+                       "url": "wss://npush102.agah.ir/", "payload": payload})
+
+
+def test_auth_check_matches_connect_field_to_session(tmp_path):
+    cap = tmp_path / "asa-network.ndjson"
+    cap.write_text(
+        _ws_line("ws-sent", 'CONNECT {"protocol":1,"auth_token":"SECRETJWTVALUE"}\r\n') + "\n"
+        + _ws_line("ws-recv", "PING nonce1\r\n") + "\n"
+        + _ws_line("ws-sent", "PONG sig9\r\n") + "\n",
+        encoding="utf-8")
+    rep = asa_ws.auth_check(str(cap), {"accessToken2": "SECRETJWTVALUE"})
+    assert rep["connect_found"] is True
+    assert rep["matches"] == [{"connect_key": "auth_token", "session_key": "accessToken2"}]
+    assert rep["server_challenge_nonce"] is True
+    assert rep["pong_carried_signature"] is True
+    assert "SECRETJWTVALUE" not in json.dumps(rep)  # values never leak
+
+
+def test_auth_check_prefix_match_when_truncated(tmp_path):
+    cap = tmp_path / "asa-network.ndjson"
+    # capture cut the value mid-string (no closing quote / brace)
+    cap.write_text(
+        _ws_line("ws-sent", 'CONNECT {"protocol":1,"jwt":"VERYLONGTOKENPREFIX') + "\n",
+        encoding="utf-8")
+    rep = asa_ws.auth_check(str(cap), {"accessToken2": "VERYLONGTOKENPREFIX_AND_REST"})
+    assert rep["connect_truncated"] is True
+    assert rep["matches_by_prefix"] == [{"connect_key": "jwt", "session_key": "accessToken2"}]
+
+
+def test_auth_check_no_match_and_missing_connect(tmp_path):
+    cap = tmp_path / "asa-network.ndjson"
+    cap.write_text(
+        _ws_line("ws-sent", 'CONNECT {"protocol":1,"token":"AAA"}\r\n') + "\n"
+        + _ws_line("ws-sent", "PONG\r\n") + "\n"  # bare keepalive — not a signature
+        + _ws_line("ws-recv", "PING\r\n") + "\n",
+        encoding="utf-8")
+    rep = asa_ws.auth_check(str(cap), {"accessToken2": "BBB"})
+    assert rep["matches"] == [] and rep["matches_by_prefix"] == []
+    assert rep["server_challenge_nonce"] is False
+    assert rep["pong_carried_signature"] is False
+
+    empty = tmp_path / "empty.ndjson"
+    empty.write_text(_ws_line("ws-recv", "INFO {}\r\n") + "\n", encoding="utf-8")
+    rep2 = asa_ws.auth_check(str(empty), {})
+    assert rep2["connect_found"] is False and rep2["note"]
