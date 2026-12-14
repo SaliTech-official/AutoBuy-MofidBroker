@@ -335,13 +335,59 @@ def _payload_kind(text: str) -> str:
     return first if first in known else "other"
 
 
-def _storage_records(page) -> list[dict]:
-    """Inventory browser storage as SAFE fingerprints (key names + sha256 + len).
+def _value_json_keys(value: str) -> list[str]:
+    """Key names inside a JSON-ish storage value (names only, capped)."""
+    text = (value or "").lstrip()
+    if not text.startswith(("{", "[")):
+        return []
+    return sorted({m.group(1) for m in re.finditer(
+        r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:', text)})[:25]
 
-    The push key material (nkey seed / NATS user JWT) most likely lives here —
-    values are hashed in memory and never recorded or printed."""
+
+def _connect_values(records) -> dict:
+    """Extract the REAL client's CONNECT auth values from recorded frames.
+
+    Values live in memory only — used as needles for containment checks, never
+    written into any record."""
+    for rec in records:
+        if rec.get("type") != "ws-sent":
+            continue
+        text = _payload_text(rec.get("payload") or "")
+        if not text.lstrip().startswith("CONNECT"):
+            continue
+        start = text.find("{")
+        if start < 0:
+            continue
+        try:
+            data = json.loads(text[start:])
+        except ValueError:
+            data = _partial_json_scalars(text[start:])
+        return {k: v for k, v in data.items()
+                if isinstance(v, str) and v and k not in ("name", "lang", "version", "echo")}
+    return {}
+
+
+def _fingerprint_record(kind: str, key: str, value: str, needles: dict,
+                        extra: dict | None = None) -> dict:
     import hashlib
 
+    rec = {
+        "type": kind,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "sha256": hashlib.sha256((value or "").encode("utf-8", "replace")).hexdigest(),
+        "len": len(value or ""),
+        "contains": sorted(k for k, v in needles.items() if v and v in (value or "")),
+        "json_keys": _value_json_keys(value or ""),
+    }
+    rec.update(extra or {})
+    return rec
+
+
+def _storage_records(page, needles: dict | None = None) -> list[dict]:
+    """Inventory browser storage as SAFE fingerprints (names + sha256 + len),
+    plus whether a value CONTAINS a CONNECT field (names only) and the JSON
+    key names inside it. Values are hashed/compared in memory only — the push
+    key material (nkey seed / NATS user JWT) most likely lives here."""
     js = """
     () => {
         const out = [];
@@ -359,15 +405,23 @@ def _storage_records(page) -> list[dict]:
     """
     out = []
     for entry in (page.evaluate(js) or []):
-        value = entry.get("value") or ""
-        out.append({
-            "type": "storage",
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "area": entry.get("area"),
-            "key": entry.get("key"),
-            "sha256": hashlib.sha256(value.encode("utf-8", "replace")).hexdigest(),
-            "len": len(value),
-        })
+        out.append(_fingerprint_record(
+            "storage", entry.get("key"), entry.get("value") or "", needles or {},
+            extra={"area": entry.get("area"), "key": entry.get("key")}))
+    return out
+
+
+def _cookie_records(context, needles: dict | None = None) -> list[dict]:
+    """Cookie inventory — same safe fingerprints as storage."""
+    try:
+        cookies = context.cookies() or []
+    except Exception:  # noqa: BLE001 — context may be gone
+        return []
+    out = []
+    for c in cookies:
+        out.append(_fingerprint_record(
+            "cookie", c.get("name"), c.get("value") or "", needles or {},
+            extra={"area": "cookies", "key": c.get("name")}))
     return out
 
 
@@ -404,6 +458,8 @@ def auth_check(capture_path: str, session: dict) -> dict:
     challenge = False
     http_records = []
     storage_entries = []
+    body_band_hints: list = []
+    body_token_hints: list = []
     ws_stats: dict = {"open": 0, "sent": 0, "recv": 0, "urls": [],
                       "sent_kinds": {}, "recv_kinds": {}}
     with open(capture_path, encoding="utf-8") as f:
@@ -419,8 +475,18 @@ def auth_check(capture_path: str, session: dict) -> dict:
                 if u and u not in ws_stats["urls"]:
                     ws_stats["urls"].append(u)
                 continue
-            if rtype == "storage":
+            if rtype in ("storage", "cookie"):
                 storage_entries.append(rec)
+                continue
+            if rtype == "body-hints":
+                if rec.get("band_fields"):
+                    body_band_hints.append({
+                        "method": rec.get("method"), "url": rec.get("url"),
+                        "fields": list(rec["band_fields"])})
+                if rec.get("token_fields"):
+                    body_token_hints.append({
+                        "method": rec.get("method"), "url": rec.get("url"),
+                        "fields": list(rec["token_fields"])})
                 continue
             if rtype in ("ws-sent", "ws-recv"):
                 direction = "sent" if rtype == "ws-sent" else "recv"
@@ -450,12 +516,15 @@ def auth_check(capture_path: str, session: dict) -> dict:
         "matches_by_prefix": [],
         "matches_storage": [],
         "token_source_in_http": [],
-        "http_band_field_hints": [],
+        "token_field_name_hints": body_token_hints,
+        "http_band_field_hints": list(body_band_hints),
         "server_challenge_nonce": challenge,
         "pong_carried_signature": bool(pongs),
         "ws_events": ws_stats,
         "storage": [{"area": e.get("area"), "key": e.get("key"),
-                     "sha256_8": (e.get("sha256") or "")[:8], "len": e.get("len")}
+                     "sha256_8": (e.get("sha256") or "")[:8], "len": e.get("len"),
+                     "contains": e.get("contains") or [],
+                     "json_keys": e.get("json_keys") or []}
                     for e in storage_entries],
         "note": "",
     }
@@ -586,7 +655,10 @@ def capture_live(seconds: float = 30.0, out_dir: str = "artifacts",
                     page.wait_for_timeout(250)  # pump the sync-API dispatcher
             finally:
                 try:
-                    for rec in _storage_records(page):
+                    needles = _connect_values(recorder.records)
+                    for rec in _storage_records(page, needles):
+                        recorder.records.append(rec)
+                    for rec in _cookie_records(context, needles):
                         recorder.records.append(rec)
                 except Exception:  # noqa: BLE001 — page may be gone
                     pass
@@ -672,9 +744,17 @@ def main(argv=None) -> int:
         for m in report.get("matches_storage", []):
             print(f"VERDICT: connect.{m['connect_key']} lives in "
                   f"{m['area']}.{m['key']} — push key material located.")
+        for e in report.get("storage", []):
+            for c in e.get("contains", []):
+                print(f"VERDICT: {e['area']}.{e['key']} CONTAINS connect.{c} — "
+                      "push key material located.")
         if report.get("storage") and not report.get("matches_storage"):
             keys = ", ".join(f"{e['area']}.{e['key']}" for e in report["storage"])
             print(f"Storage inventory (names only): {keys or '(empty)'}")
+        if report.get("token_field_name_hints"):
+            print("RESPONSES WITH PUSH-KEY-ISH FIELD NAMES (names only):")
+            for h in report["token_field_name_hints"]:
+                print(f"  {h['method']} {h['url']} -> {', '.join(h['fields'])}")
         if report.get("http_band_field_hints"):
             print("REST PRICE-BAND CANDIDATES (field names only):")
             for h in report["http_band_field_hints"]:

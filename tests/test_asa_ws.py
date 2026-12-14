@@ -331,7 +331,8 @@ def test_capture_live_writes_ndjson(tmp_path, monkeypatch):
     rep = asa_ws.auth_check(path, {})
     assert rep["connect_found"] is False and rep["note"]
     assert rep["storage"] == [{"area": "localStorage", "key": "natSeed",
-                               "sha256_8": rep["storage"][0]["sha256_8"], "len": 9}]
+                               "sha256_8": rep["storage"][0]["sha256_8"], "len": 9,
+                               "contains": [], "json_keys": []}]
 
 
 # ── self-diagnosis: what did the recording actually see? ──────────
@@ -399,3 +400,57 @@ def test_auth_check_detects_nonce_in_info_frame(tmp_path):
         encoding="utf-8")
     rep = asa_ws.auth_check(str(cap), {})
     assert rep["server_challenge_nonce"] is True
+
+
+# ── containment + structure of storage values (names only) ───────
+class _StoragePage:
+    def __init__(self, entries):
+        self._entries = entries
+
+    def evaluate(self, _js, arg=None):
+        return self._entries
+
+
+def test_storage_records_containment_and_json_keys():
+    """A storage value that merely CONTAINS a CONNECT field must be flagged —
+    and its JSON key names listed — without ever recording the value."""
+    page = _StoragePage([{
+        "area": "localStorage", "key": "__obfuscated__fv",
+        "value": '{"natJwt":"NEEDLE123","nkey":"UABC"}'}])
+    (rec,) = asa_ws._storage_records(page, {"jwt": "NEEDLE123", "sig": "OTHER"})
+    assert rec["contains"] == ["jwt"]
+    assert rec["json_keys"] == ["natJwt", "nkey"]
+    assert "NEEDLE123" not in json.dumps(rec) and "UABC" not in json.dumps(rec)
+
+
+def test_auth_check_reads_body_hints_records(tmp_path):
+    """Full-body scan records (band + push-key field names) must surface."""
+    cap = tmp_path / "asa-network.ndjson"
+    cap.write_text(
+        json.dumps({"type": "body-hints", "method": "GET",
+                    "url": "https://tseonlineapi.agah.com/api/v1/instrument",
+                    "band_fields": ["psGelStaMax", "psGelStaMin"],
+                    "token_fields": ["pushJwt", "nkey"]}) + "\n",
+        encoding="utf-8")
+    rep = asa_ws.auth_check(str(cap), {})
+    assert rep["http_band_field_hints"] == [{
+        "method": "GET",
+        "url": "https://tseonlineapi.agah.com/api/v1/instrument",
+        "fields": ["psGelStaMax", "psGelStaMin"]}]
+    assert rep["token_field_name_hints"] == [{
+        "method": "GET",
+        "url": "https://tseonlineapi.agah.com/api/v1/instrument",
+        "fields": ["pushJwt", "nkey"]}]
+
+
+def test_extract_body_hints_finds_tse_style_names():
+    import asa_capture
+
+    hints = asa_capture._extract_body_hints(
+        '{"rows":[{"psGelStaMax":13000,"psGelStaMin":12000,"lastPrice":12500,'
+        '"natPushJwt":"ey...","nkey":"UABC","maxQuantity":5}]}')
+    assert hints["band_fields"] == ["psGelStaMax", "psGelStaMin"]
+    assert hints["token_fields"] == ["natPushJwt", "nkey"]
+    # lastPrice (no min/max) and maxQuantity (no price/gel) are NOT band fields
+    assert "lastPrice" not in hints["band_fields"]
+    assert "maxQuantity" not in hints["band_fields"]

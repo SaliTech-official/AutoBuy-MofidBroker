@@ -134,6 +134,29 @@ def _truncate(body):
 
 
 # ── Traffic recorder ────────────────────────────────────
+# ── Body field-name hints (full-body scan, names only) ───────────
+_BAND_NAME_RE = re.compile(r"min|max|low|high|threshold|band|allowed", re.I)
+_BAND_NAME_RE2 = re.compile(r"price|gel|ps|nav", re.I)
+_TOKEN_NAME_RE = re.compile(r"jwt|nkey|seed|sig|secret|private|passphrase|cred", re.I)
+
+
+def _extract_body_hints(body: str) -> dict:
+    """Field NAMES in a response body that look like price-band data or push
+    key material. Scanned on the FULL body before truncation/redaction —
+    names only; values are never recorded."""
+    band, token = [], []
+    for m in re.finditer(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:', body or ""):
+        name = m.group(1)
+        if re.search(r"threshold|band", name, re.I) or (
+                _BAND_NAME_RE.search(name) and _BAND_NAME_RE2.search(name)):
+            if name not in band:
+                band.append(name)
+        elif _TOKEN_NAME_RE.search(name):
+            if name not in token:
+                token.append(name)
+    return {"band_fields": band[:25], "token_fields": token[:25]}
+
+
 class TrafficRecorder:
     """Collects request/response/WS facts per page, dumped as ndjson at the end."""
 
@@ -185,7 +208,17 @@ class TrafficRecorder:
             try:
                 ct = rec["content_type"]
                 if "json" in ct or "text/plain" in ct or "text/html" in ct:
-                    rec["body"] = _truncate(_redact_body(response.text()))
+                    full = response.text()
+                    hints = _extract_body_hints(full)  # FULL body — stored bodies get truncated
+                    if hints["band_fields"] or hints["token_fields"]:
+                        self.records.append({
+                            "ts": rec["ts"],
+                            "type": "body-hints",
+                            "method": rec["method"],
+                            "url": url.split("?")[0],
+                            **hints,
+                        })
+                    rec["body"] = _truncate(_redact_body(full))
             except Exception as e:
                 rec["body_error"] = str(e)
             self.records.append(rec)
