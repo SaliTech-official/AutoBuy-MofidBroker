@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 
 # Push hosts seen live (run 2 used npush101, run 3 npush106; INFO lists the
@@ -334,6 +335,61 @@ def _payload_kind(text: str) -> str:
     return first if first in known else "other"
 
 
+def _storage_records(page) -> list[dict]:
+    """Inventory browser storage as SAFE fingerprints (key names + sha256 + len).
+
+    The push key material (nkey seed / NATS user JWT) most likely lives here —
+    values are hashed in memory and never recorded or printed."""
+    import hashlib
+
+    js = """
+    () => {
+        const out = [];
+        for (const area of ['localStorage', 'sessionStorage']) {
+            try {
+                const s = window[area];
+                for (let i = 0; i < s.length; i++) {
+                    const k = s.key(i);
+                    out.push({area, key: k, value: s.getItem(k)});
+                }
+            } catch (e) {}
+        }
+        return out;
+    }
+    """
+    out = []
+    for entry in (page.evaluate(js) or []):
+        value = entry.get("value") or ""
+        out.append({
+            "type": "storage",
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "area": entry.get("area"),
+            "key": entry.get("key"),
+            "sha256": hashlib.sha256(value.encode("utf-8", "replace")).hexdigest(),
+            "len": len(value),
+        })
+    return out
+
+
+_BAND_FIELD_RE = re.compile(
+    r"(?:min|max|low|high)[A-Za-z_]*(?:price|allowed|gel)"
+    r"|(?:price|allowed)[A-Za-z_]*(?:min|max|low|high)"
+    r"|threshold|band", re.I)
+
+
+def _price_band_field_names(body: str) -> list[str]:
+    """JSON field names in a response body that look like price-band data.
+    Names only — values are never returned."""
+    import re as _re
+
+    names = []
+    for m in _re.finditer(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:', body):
+        name = m.group(1)
+        if _BAND_FIELD_RE.search(name) and name not in names:
+            names.append(name)
+    return names[:20]
+
+
 def auth_check(capture_path: str, session: dict) -> dict:
     """Match the captured CONNECT auth fields against cached session tokens.
 
@@ -347,6 +403,7 @@ def auth_check(capture_path: str, session: dict) -> dict:
     connects, pongs = [], []
     challenge = False
     http_records = []
+    storage_entries = []
     ws_stats: dict = {"open": 0, "sent": 0, "recv": 0, "urls": [],
                       "sent_kinds": {}, "recv_kinds": {}}
     with open(capture_path, encoding="utf-8") as f:
@@ -362,6 +419,9 @@ def auth_check(capture_path: str, session: dict) -> dict:
                 if u and u not in ws_stats["urls"]:
                     ws_stats["urls"].append(u)
                 continue
+            if rtype == "storage":
+                storage_entries.append(rec)
+                continue
             if rtype in ("ws-sent", "ws-recv"):
                 direction = "sent" if rtype == "ws-sent" else "recv"
                 ws_stats[direction] += 1
@@ -375,6 +435,8 @@ def auth_check(capture_path: str, session: dict) -> dict:
                     pongs.append(text)
                 elif direction == "recv" and text.startswith("PING") and len(text.strip()) > 4:
                     challenge = True  # PING <nonce> — challenge-response auth
+                elif direction == "recv" and kind == "INFO" and '"nonce"' in text:
+                    challenge = True  # nkey auth: the nonce to sign ships in INFO
                 continue
             if rtype in ("request", "response", "requestfailed"):
                 http_records.append(rec)
@@ -386,10 +448,15 @@ def auth_check(capture_path: str, session: dict) -> dict:
         "connect_keys": [],
         "matches": [],
         "matches_by_prefix": [],
+        "matches_storage": [],
         "token_source_in_http": [],
+        "http_band_field_hints": [],
         "server_challenge_nonce": challenge,
         "pong_carried_signature": bool(pongs),
         "ws_events": ws_stats,
+        "storage": [{"area": e.get("area"), "key": e.get("key"),
+                     "sha256_8": (e.get("sha256") or "")[:8], "len": e.get("len")}
+                    for e in storage_entries],
         "note": "",
     }
     if not connects:
@@ -450,6 +517,28 @@ def auth_check(capture_path: str, session: dict) -> dict:
                     "method": rec.get("method"),
                     "url": (rec.get("url") or "").split("?")[0],
                 })
+
+    # which storage entry holds a CONNECT value? (sha256 compare — values never shown)
+    import hashlib
+
+    for ckey, cval in fields_all.items():
+        digest = hashlib.sha256(cval.encode("utf-8", "replace")).hexdigest()
+        for e in storage_entries:
+            if e.get("sha256") == digest:
+                report["matches_storage"].append({
+                    "connect_key": ckey, "area": e.get("area"), "key": e.get("key")})
+
+    # REST responses that LOOK like they carry price-band fields (names only)
+    for rec in http_records:
+        if rec.get("type") != "response":
+            continue
+        names = _price_band_field_names(str(rec.get("body") or ""))
+        if names:
+            report["http_band_field_hints"].append({
+                "method": rec.get("method"),
+                "url": (rec.get("url") or "").split("?")[0],
+                "fields": names,
+            })
     return report
 
 
@@ -496,6 +585,11 @@ def capture_live(seconds: float = 30.0, out_dir: str = "artifacts",
                 while time.time() < end:
                     page.wait_for_timeout(250)  # pump the sync-API dispatcher
             finally:
+                try:
+                    for rec in _storage_records(page):
+                        recorder.records.append(rec)
+                except Exception:  # noqa: BLE001 — page may be gone
+                    pass
                 try:
                     context.close()
                 except Exception:  # noqa: BLE001 — window may already be closed
@@ -575,6 +669,16 @@ def main(argv=None) -> int:
         else:
             print("VERDICT: no CONNECT frame was recorded.")
             print(report["note"])
+        for m in report.get("matches_storage", []):
+            print(f"VERDICT: connect.{m['connect_key']} lives in "
+                  f"{m['area']}.{m['key']} — push key material located.")
+        if report.get("storage") and not report.get("matches_storage"):
+            keys = ", ".join(f"{e['area']}.{e['key']}" for e in report["storage"])
+            print(f"Storage inventory (names only): {keys or '(empty)'}")
+        if report.get("http_band_field_hints"):
+            print("REST PRICE-BAND CANDIDATES (field names only):")
+            for h in report["http_band_field_hints"]:
+                print(f"  {h['method']} {h['url']} -> {', '.join(h['fields'])}")
         return 0
 
     if not args.isin:

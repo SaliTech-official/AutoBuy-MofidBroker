@@ -287,6 +287,9 @@ class _LivePage:
     def wait_for_timeout(self, _ms):
         pass
 
+    def evaluate(self, _js, arg=None):
+        return [{"area": "localStorage", "key": "natSeed", "value": "TOPSECRET"}]
+
 
 class _LiveCtx:
     def __init__(self, page):
@@ -321,9 +324,14 @@ def test_capture_live_writes_ndjson(tmp_path, monkeypatch):
                         lambda: _LivePWCM(_LiveCtx(_LivePage())))
     path = asa_ws.capture_live(seconds=0.01, out_dir=str(tmp_path))
     with open(path, encoding="utf-8") as f:
-        assert f.read() == ""  # fake page produced no traffic — file exists, empty
+        content = f.read()
+    # storage inventory recorded — key names only, values hashed away
+    assert '"type": "storage"' in content and "natSeed" in content
+    assert "TOPSECRET" not in content
     rep = asa_ws.auth_check(path, {})
     assert rep["connect_found"] is False and rep["note"]
+    assert rep["storage"] == [{"area": "localStorage", "key": "natSeed",
+                               "sha256_8": rep["storage"][0]["sha256_8"], "len": 9}]
 
 
 # ── self-diagnosis: what did the recording actually see? ──────────
@@ -354,3 +362,40 @@ def test_auth_check_note_explains_no_ws_at_all(tmp_path):
     assert rep["ws_events"]["open"] == 0
     assert "push client did not start" in rep["note"]
     assert "market hours" in rep["note"]
+
+
+def test_auth_check_matches_storage_and_reports_band_fields(tmp_path):
+    """The push key material in storage must be located by hash, and REST
+    responses carrying price-band-ish field NAMES must be listed."""
+    import hashlib
+
+    secret = "SECRETJWTVALUE"
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    cap = tmp_path / "asa-network.ndjson"
+    cap.write_text(
+        _ws_line("ws-sent", f'CONNECT {{"protocol":1,"auth_token":"{secret}"}}\r\n') + "\n"
+        + json.dumps({"type": "storage", "area": "localStorage",
+                      "key": "natUserJwt", "sha256": digest, "len": len(secret)}) + "\n"
+        + json.dumps({"type": "response", "method": "GET",
+                      "url": "https://tseonlineapi.agah.com/api/v1/watch?x=1",
+                      "body": '{"rows":[{"maxAllowedPrice":13000,"minAllowedPrice":12000}]}'
+                      }) + "\n",
+        encoding="utf-8")
+    rep = asa_ws.auth_check(str(cap), {})
+    assert rep["matches_storage"] == [
+        {"connect_key": "auth_token", "area": "localStorage", "key": "natUserJwt"}]
+    assert rep["http_band_field_hints"] == [{
+        "method": "GET",
+        "url": "https://tseonlineapi.agah.com/api/v1/watch",
+        "fields": ["maxAllowedPrice", "minAllowedPrice"]}]
+    assert secret not in json.dumps(rep)
+
+
+def test_auth_check_detects_nonce_in_info_frame(tmp_path):
+    """nkey auth signs the nonce that ships in the server's INFO frame."""
+    cap = tmp_path / "asa-network.ndjson"
+    cap.write_text(
+        _ws_line("ws-recv", 'INFO {"server_id":"X","nonce":"abc123"}\r\n') + "\n",
+        encoding="utf-8")
+    rep = asa_ws.auth_check(str(cap), {})
+    assert rep["server_challenge_nonce"] is True
