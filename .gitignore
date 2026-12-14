@@ -10,8 +10,10 @@ logs/
 *.log
 # Cached API session token (JSON, chmod 0600) — never commit
 .mofid_token*
-# Agah/AsaTrader cached session (accessToken + useridentifier) — never commit
-asa-token.json
+# Agah/AsaTrader cached sessions (accessToken + useridentifier) — never commit
+asa-token*.json
+# Agah multi-account rows (account data)
+asa_run_many*.json
 
 # Test artifacts (smoke-test screenshots, DOM dumps, discovery profile)
 artifacts/

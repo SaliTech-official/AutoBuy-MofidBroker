@@ -38,6 +38,19 @@ MARKET_LATEST = dt_time(12, 30, 0)
 CLOCK_DEADLINE_SECONDS = 3600
 CLOCK_POLL_INTERVAL = 0.25
 
+
+def _poll_interval(now: dt_time, target: dt_time) -> float:
+    """Adaptive polling — coarse far from the target, fine near it, so the
+    submit goes out as close to T as possible (submit speed is paramount)."""
+    gap = (target.hour * 3600 + target.minute * 60 + target.second) - (
+        now.hour * 3600 + now.minute * 60 + now.second
+    )
+    if gap > 10:
+        return CLOCK_POLL_INTERVAL
+    if gap > 1:
+        return 0.05
+    return 0.01
+
 NO_NOTIFICATION = "(no notification found)"
 
 # Agah-side accept/reject vocabulary (captured decisionStatusTitle is
@@ -177,7 +190,7 @@ def wait_until_broker_time(
             logger.info("Target time reached: %s", now.strftime("%H:%M:%S"))
             return now
 
-        sleep_fn(CLOCK_POLL_INTERVAL)
+        sleep_fn(_poll_interval(now, target))
 
 
 # ── Order acceptance ──────────────────────────────────────────────

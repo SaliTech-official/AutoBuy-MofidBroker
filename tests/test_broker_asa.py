@@ -126,6 +126,13 @@ def test_market_latest_matches_tehran_session():
     assert MARKET_LATEST == dt_time(12, 30, 0)
 
 
+def test_poll_interval_is_adaptive_near_target():
+    # far → coarse, near → fine, last second → finest (submit speed)
+    assert broker_asa._poll_interval(dt_time(8, 0, 0), dt_time(8, 44, 58)) == broker_asa.CLOCK_POLL_INTERVAL
+    assert broker_asa._poll_interval(dt_time(8, 44, 55), dt_time(8, 44, 58)) == 0.05
+    assert broker_asa._poll_interval(dt_time(8, 44, 57), dt_time(8, 44, 58)) == 0.01
+
+
 # ── post-buy verification ─────────────────────────────────────────
 def _client_with_rows(rows):
     import json
