@@ -1,0 +1,241 @@
+"""Offline tests for the Agah/AsaTrader REST client (asa_api.py).
+
+Everything here runs against MockTransport — no network, no real tokens.
+Payload expectations are byte-faithful against the 2026-12-14 gated capture.
+"""
+
+import json
+import re
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+
+import asa_api
+from asa_api import (
+    AsaApiAuthError,
+    AsaApiError,
+    AsaApiClient,
+    MockTransport,
+    _redact,
+    load_session,
+    save_session,
+)
+
+CREATED_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+
+
+def make_client(routes, calls=None, **kw):
+    return AsaApiClient("test-token", "TESTdXNlcg==", MockTransport(routes, calls), **kw)
+
+
+def envelope(data):
+    return json.dumps(
+        {"isSuccess": True, "message": "عملیات با موفقیت انجام شد", "errorCode": -1,
+         "data": data, "problemDetail": None},
+        ensure_ascii=False,
+    )
+
+
+# ── payload ───────────────────────────────────────────────────────
+def test_build_buy_payload_matches_capture():
+    p = AsaApiClient.build_buy_payload(
+        isin="IRO3ITMC0001", quantity=1000, price=6250,
+        now=datetime(2026, 12, 14, 7, 15, 42, 426000, tzinfo=timezone.utc),
+    )
+    assert p == {
+        "categoryId": p["categoryId"],  # fresh uuid — checked separately
+        "bankAccountId": 0,
+        "disclosedQuantity": None,
+        "nscId": "IRO3ITMC0001",
+        "orderSide": 1,
+        "price": 6250,
+        "quantity": 1000,
+        "validityType": 1,
+        "minimumQuantity": None,
+        "validityDate": None,
+        "creationDate": "2026-12-14T07:15:42.426Z",
+    }
+    # exact key set — the captured body has no extra fields
+    assert set(p) == {
+        "categoryId", "bankAccountId", "disclosedQuantity", "nscId", "orderSide",
+        "price", "quantity", "validityType", "minimumQuantity", "validityDate",
+        "creationDate",
+    }
+    uuid.UUID(p["categoryId"])  # valid uuid4 string
+
+
+def test_category_id_is_fresh_per_order():
+    a = AsaApiClient.build_buy_payload(isin="IRO1KSHJ0001", quantity=1300, price=13330)
+    b = AsaApiClient.build_buy_payload(isin="IRO1KSHJ0001", quantity=1300, price=13330)
+    assert a["categoryId"] != b["categoryId"]
+
+
+def test_creation_date_format_is_utc_millis_z():
+    assert CREATED_RE.match(AsaApiClient._creation_date())
+
+
+# ── validation (Agah's own rules) ─────────────────────────────────
+def test_validate_buy_rejects_bad_isin():
+    with pytest.raises(AsaApiError, match="ISIN"):
+        AsaApiClient.validate_buy(isin="خودرو", price=6250, quantity=1000)
+
+
+def test_validate_buy_rejects_under_min_value():
+    # 4999 x 1000 = 4,999,000 Rial < 5,000,000 (500,000 Toman + commission)
+    with pytest.raises(AsaApiError, match="minimum"):
+        AsaApiClient.validate_buy(isin="IRO1KSHJ0001", price=4999, quantity=1000)
+
+
+def test_validate_buy_accepts_captured_minimum_shape():
+    AsaApiClient.validate_buy(isin="IRO3ITMC0001", price=6250, quantity=1000)  # 6.25m Rial
+
+
+def test_validate_buy_rejects_zero_and_split_sizes():
+    with pytest.raises(AsaApiError):
+        AsaApiClient.validate_buy(isin="IRO1KSHJ0001", price=6250, quantity=0)
+    with pytest.raises(AsaApiError, match="200,000"):
+        AsaApiClient.validate_buy(isin="IRO1KSHJ0001", price=6250, quantity=200_001)
+
+
+# ── request plumbing ──────────────────────────────────────────────
+def test_submit_buy_posts_captured_path_body_and_headers():
+    calls = []
+    c = make_client({("POST", "/api/v1/order"): (200, envelope({"id": 1}))}, calls)
+    c.submit_buy(isin="IRO3ITMC0001", quantity=1000, price=6250)
+    (call,) = calls
+    assert call["url"] == "https://tseonlineapi.agah.com/api/v1/order"
+    assert call["headers"]["authorization"] == "Bearer test-token"
+    assert call["headers"]["useridentifier"] == "TESTdXNlcg=="
+    assert call["headers"]["content-type"] == "application/json"
+    body = call["json_body"]
+    assert body["nscId"] == "IRO3ITMC0001"
+    assert body["orderSide"] == 1 and body["validityType"] == 1
+    assert CREATED_RE.match(body["creationDate"])
+
+
+def test_submit_throttle_respects_450ms_send_to_send():
+    slept = []
+    clock = {"t": 0.0}
+
+    def mono():
+        return clock["t"]
+
+    def sleep(s):
+        slept.append(s)
+        clock["t"] += s
+
+    c = make_client({("POST", "/api/v1/order"): (200, envelope(None))},
+                    monotonic_fn=mono, sleep_fn=sleep)
+    c.submit_buy(isin="IRO1KSHJ0001", quantity=1300, price=13330)
+    clock["t"] += 0.10  # second submit only 100 ms later
+    c.submit_buy(isin="IRO1KSHJ0001", quantity=1300, price=13330)
+    assert slept and abs(slept[0] - 0.35) < 1e-6  # 450 - 100
+
+
+def test_broker_error_envelope_raises_with_message():
+    body = json.dumps({"isSuccess": False, "message": "خارج از بازه قیمتی",
+                       "errorCode": 7003, "data": None, "problemDetail": None})
+    c = make_client({("POST", "/api/v1/order"): (200, body)})
+    with pytest.raises(AsaApiError, match="خارج از بازه"):
+        c.submit_buy(isin="IRO1KSHJ0001", quantity=1300, price=13330)
+
+
+def test_401_raises_auth_error():
+    c = make_client({("GET", "/api/v1/order"): (401, "")})
+    with pytest.raises(AsaApiAuthError):
+        c.list_orders()
+
+
+def test_list_orders_parses_captured_shape():
+    captured = {"data": [{"id": 1047887047, "instrumentName": "ختوسعه", "orderSide": 1,
+                          "initialQuantity": 1000, "initialPrice": 6250,
+                          "decisionStateTitle": "فعال",
+                          "decisionStatusTitle": "ثبت شده در بورس",
+                          "nscId": "IRO3ITMC0001"}],
+                "totalCount": 1}
+    c = make_client({("GET", "/api/v1/order"): (200, envelope(captured))})
+    rows = c.list_orders()
+    assert rows[0]["nscId"] == "IRO3ITMC0001"
+    assert rows[0]["id"] == 1047887047
+
+
+def test_matching_order_and_baseline_growth():
+    row = {"id": 7, "nscId": "IRO1KSHJ0001", "initialQuantity": 1300, "initialPrice": 13330}
+    c = make_client({("GET", "/api/v1/order"): (200, envelope({"data": [row], "totalCount": 1}))})
+    assert c.matching_order(isin="IRO1KSHJ0001", quantity=1300, price=13330)["id"] == 7
+    assert c.matching_order(isin="IRO1KSHJ0001", quantity=999, price=13330) is None
+    assert c.order_appeared(isin="IRO1KSHJ0001", quantity=1300, price=13330) is True
+    # with a baseline of the same length the count did not grow → False
+    assert c.order_appeared(isin="IRO1KSHJ0001", quantity=1300, price=13330, baseline=[row]) is False
+
+
+def test_cancel_order_body_is_creation_date_only():
+    calls = []
+    c = make_client({("POST", "/api/v1/order/1047887047/cancel"): (200, envelope(None))}, calls)
+    c.cancel_order(1047887047)
+    (call,) = calls
+    assert call["url"].endswith("/api/v1/order/1047887047/cancel")
+    assert set(call["json_body"]) == {"creationDate"}
+    assert CREATED_RE.match(call["json_body"]["creationDate"])
+
+
+# ── session cache ─────────────────────────────────────────────────
+def test_session_roundtrip(tmp_path):
+    path = str(tmp_path / "asa-token.json")
+    sess = {"accessToken": "tok", "refreshToken": "ref", "userIdentifier": "uid"}
+    save_session(sess, path)
+    assert load_session(path) == sess
+    assert load_session(str(tmp_path / "missing.json")) is None
+
+
+class _FakePage:
+    """Registers canned events synchronously at `on()` time."""
+
+    def __init__(self, resp=None, req=None):
+        self._resp, self._req = resp, req
+
+    def on(self, event, cb):
+        if event == "response" and self._resp is not None:
+            cb(self._resp)
+        elif event == "request" and self._req is not None:
+            cb(self._req)
+
+
+class _FakeResp:
+    url = "https://tseonlineapi.agah.com/api/v1/users/authenticate"
+
+    def json(self):
+        return {"isSuccess": True, "errorCode": -1,
+                "data": {"accessToken": "AT", "refreshToken": "RT", "userIdentifier": "UID"}}
+
+
+class _FakeReq:
+    url = "https://tseonlineapi.agah.com/api/v1/order"
+    headers = {"authorization": "Bearer FALLBACK", "useridentifier": "FB-UID"}
+
+
+def test_extract_session_from_authenticate_response():
+    s = asa_api.extract_asa_session(_FakePage(resp=_FakeResp()), timeout=1.0)
+    assert s == {"accessToken": "AT", "refreshToken": "RT", "userIdentifier": "UID"}
+
+
+def test_extract_session_falls_back_to_request_headers():
+    s = asa_api.extract_asa_session(_FakePage(req=_FakeReq()), timeout=1.0)
+    assert s["accessToken"] == "FALLBACK"
+    assert s["userIdentifier"] == "FB-UID"
+
+
+def test_extract_session_times_out_without_signals():
+    with pytest.raises(AsaApiError, match="No AsaTrader token"):
+        asa_api.extract_asa_session(_FakePage(), timeout=0.3)
+
+
+# ── redaction ─────────────────────────────────────────────────────
+def test_redact_masks_tokens_and_passwords():
+    out = _redact({"accessToken": "SECRET", "userIdentifier": "uid",
+                   "nested": {"password": "p", "captcha": "c"}, "rows": [{"refreshToken": "r"}]})
+    assert out["accessToken"] == "[redacted]"
+    assert out["nested"]["password"] == "[redacted]"
+    assert out["rows"][0]["refreshToken"] == "[redacted]"
+    assert out["userIdentifier"] == "uid"

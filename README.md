@@ -213,6 +213,15 @@ Full walkthrough — config format, credentials, launch day, troubleshooting:
 
 ---
 
+## Agah (AsaTrader) port — separate, WIP
+
+New files only (`asa_api.py`, `broker_asa.py`, `locators_asa.py`,
+`asa_capture.py`) — nothing here touches the Mofid code path. Endpoint
+capture tooling and guide: [docs/asa-capture_FA.md](docs/asa-capture_FA.md);
+API client walkthrough: [docs/asa-api_FA.md](docs/asa-api_FA.md) (Persian).
+
+---
+
 ## Workflow
 
 1. **Auth** — a cached API token when one is still valid (ADR-005), otherwise an automated Playwright login

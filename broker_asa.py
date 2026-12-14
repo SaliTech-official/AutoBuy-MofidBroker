@@ -1,0 +1,222 @@
+"""Agah broker orchestration (AsaTrader) — mirrors broker.py's contract
+WITHOUT importing any Mofid module ("Agah work must not mix with Mofid code").
+
+Mapping onto broker.py:
+- ``login`` / ``login_interactive`` — browser-assisted login; captcha/OTP are
+  typed by the operator (never automated). Tokens are captured from the live
+  page (the request body is JS-encrypted client-side) and cached.
+- ``get_broker_time`` — Tehran wall clock. Unlike Mofid there is no captured
+  server-time endpoint; the orders API stamps rows with a local-time
+  ``requestTime``, so the local Tehran clock is the clock the UI shows too.
+- ``wait_until_broker_time`` — same semantics as broker.py: hard deadline,
+  ``should_stop`` polled each iteration (Ctrl+C must feel instant), retry on
+  transient clock read failure.
+- ``is_order_accepted`` — FAILURE keywords first, deliberately: Persian
+  negation is a prefix («ناموفق» contains «موفق»), and a success-first check
+  reports rejected orders as accepted (the exact bug the Mofid review fixed).
+- ``verify_order`` — the real post-buy confirm: the order row must appear in
+  GET /api/v1/order (Agah's submit response body was never captured, so we
+  never trust it for success).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+from datetime import datetime, timedelta, time as dt_time
+
+import asa_api
+import locators_asa
+
+logger = logging.getLogger("asa-broker")
+
+# Tehran market hours: Sat–Thu 08:45–12:30.
+MARKET_OPEN = dt_time(8, 45, 0)
+MARKET_LATEST = dt_time(12, 30, 0)
+CLOCK_DEADLINE_SECONDS = 3600
+CLOCK_POLL_INTERVAL = 0.25
+
+NO_NOTIFICATION = "(no notification found)"
+
+# Agah-side accept/reject vocabulary (captured decisionStatusTitle is
+# «ثبت شده در بورس», decisionStateTitle «فعال»). FAILURE first — see module doc.
+SUCCESS_KEYWORDS = ["ثبت شده", "فعال", "پذیرفته", "انجام شد", "success", "accepted"]
+FAILURE_KEYWORDS = [
+    "خطا", "ناموفق", "رد شد", "رد شده", "خارج از بازه", "کمبود",
+    "موجودی", "نامعتبر", "مجاز نیست", "بیش از", "rejected", "failed",
+]
+
+
+# ── Login (browser-assisted; captcha typed by the operator) ────────
+def _fill_first(page, selectors, value: str) -> bool:
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count():
+                loc.fill(value)
+                return True
+        except Exception:  # noqa: BLE001 — try the next candidate
+            continue
+    return False
+
+
+def login(page, session_path: str = asa_api.SESSION_FILE) -> dict:
+    """Fill optional AGAH_USER/AGAH_PASS, wait for the operator to finish
+    login (captcha/SMS), then capture and cache the session tokens."""
+    user = os.environ.get("AGAH_USER", "").strip()
+    password = os.environ.get("AGAH_PASS", "").strip()
+    if user and password:
+        filled_u = _fill_first(page, locators_asa.LOGIN_USER_INPUT, user)
+        filled_p = _fill_first(page, locators_asa.LOGIN_PASS_INPUT, password)
+        logger.info("Credentials from AGAH_USER/AGAH_PASS filled (user: %s, pass: %s).", filled_u, filled_p)
+    else:
+        logger.info("AGAH_USER/AGAH_PASS not set — the operator types credentials by hand.")
+    logger.info("Waiting for the dashboard (URL containing %r) …", locators_asa.LOGIN_SUCCESS_URL_HINT)
+    page.wait_for_url(re.compile(re.escape(locators_asa.LOGIN_SUCCESS_URL_HINT)), timeout=180_000)
+    session = asa_api.extract_asa_session(page, timeout=30.0)
+    asa_api.save_session(session, session_path)
+    logger.info("Session captured and cached to %s.", session_path)
+    return session
+
+
+def login_interactive(session_path: str = asa_api.SESSION_FILE) -> dict:
+    """Launch a persistent AsaTrader Chrome (chrome-profiles/asa), let the
+    operator log in once, cache tokens, close. Later runs need no browser."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as pw:
+        context = pw.chromium.launch_persistent_context(
+            user_data_dir="chrome-profiles/asa",
+            headless=False,
+            viewport=None,
+        )
+        page = context.pages[0] if context.pages else context.new_page()
+        try:
+            page.goto(asa_api.WEB_ORIGIN + "/login", wait_until="domcontentloaded")
+            return login(page, session_path=session_path)
+        finally:
+            context.close()
+
+
+# ── Broker clock ──────────────────────────────────────────────────
+def get_broker_time() -> dt_time:
+    """Tehran wall clock (no broker server-time endpoint was captured)."""
+    return datetime.now().time()
+
+
+def wait_until_broker_time(
+    target: dt_time,
+    now_fn=None,
+    should_stop=None,
+    *,
+    sleep_fn=time.sleep,
+    now_datetime_fn=datetime.now,
+) -> dt_time | None:
+    """Wait until the clock shows >= target (and <= MARKET_LATEST).
+
+    Mirrors broker.wait_until_broker_time semantics: raises TimeoutError past
+    the deadline, returns None when `should_stop` asks to abort (Ctrl+C),
+    retries transient clock read failures. `now_fn` injectable for tests.
+    """
+    if now_fn is None:
+        now_fn = get_broker_time
+
+    def stop_requested() -> bool:
+        return bool(should_stop and should_stop())
+
+    deadline = now_datetime_fn() + timedelta(seconds=CLOCK_DEADLINE_SECONDS)
+    logger.info(
+        "Waiting for broker clock >= %s (deadline: %s)",
+        target.strftime("%H:%M:%S"),
+        deadline.strftime("%H:%M:%S"),
+    )
+
+    try:
+        now_fn()
+    except Exception as e:
+        raise TimeoutError(f"Cannot read broker clock: {e}") from e
+
+    while True:
+        if stop_requested():
+            logger.info("Stop requested — leaving the clock wait before %s.", target.strftime("%H:%M:%S"))
+            return None
+
+        if now_datetime_fn() > deadline:
+            raise TimeoutError(
+                f"Broker time {target} not reached within {CLOCK_DEADLINE_SECONDS}s deadline. "
+                "Market may be closed or the clock is stale."
+            )
+
+        try:
+            now = now_fn()
+        except Exception as e:  # noqa: BLE001 — transient read failure
+            if stop_requested():
+                logger.info("Stop requested — leaving the clock wait.")
+                return None
+            logger.warning("Clock read failed (%s), retrying...", e)
+            sleep_fn(CLOCK_POLL_INTERVAL)
+            continue
+
+        # NOTE: deliberately no MARKET_OPEN check — the buy target sits just
+        # BEFORE the open (e.g. 08:44:58), like broker.py's condition.
+        if now >= target and now <= MARKET_LATEST:
+            logger.info("Target time reached: %s", now.strftime("%H:%M:%S"))
+            return now
+
+        sleep_fn(CLOCK_POLL_INTERVAL)
+
+
+# ── Order acceptance ──────────────────────────────────────────────
+def is_order_accepted(broker_message: str) -> bool:
+    """Classify a broker message. FAILURE keywords win over success ones —
+    «ناموفق» (unsuccessful) contains «موفق», so success-first is a bug."""
+    msg = (broker_message or "").lower()
+    if not broker_message or NO_NOTIFICATION in msg:
+        return False
+    if any(kw in msg for kw in FAILURE_KEYWORDS):
+        return False
+    if any(kw in msg for kw in SUCCESS_KEYWORDS):
+        return True
+    logger.info("Unclassified broker message: %r", broker_message)
+    return False
+
+
+# ── Post-buy verification (the only success signal we trust) ───────
+def verify_order(
+    client: asa_api.AsaApiClient,
+    *,
+    isin: str,
+    quantity: int,
+    price: int,
+    baseline: list[dict] | None = None,
+    attempts: int = 5,
+    delay: float = 1.0,
+    sleep_fn=time.sleep,
+) -> dict | None:
+    """Poll GET /api/v1/order until our row shows up; return the row or None.
+
+    Matches on nscId + initialQuantity + initialPrice (and, with a baseline,
+    requires the row count to have grown). Never claims success on missing
+    data — None is the safe answer.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            orders = client.list_orders()
+        except asa_api.AsaApiError as e:
+            logger.warning("verify_order attempt %d/%d: %s", attempt, attempts, e)
+            sleep_fn(delay)
+            continue
+        base_len = len(baseline) if baseline is not None else 0
+        if len(orders) > base_len:
+            row = client.matching_order(isin=isin, quantity=quantity, price=price)
+            if row is not None:
+                logger.info(
+                    "Order verified in the orders list: id=%s state=%r status=%r",
+                    row.get("id"), row.get("decisionStateTitle"), row.get("decisionStatusTitle"),
+                )
+                return row
+        sleep_fn(delay)
+    logger.warning("verify_order: no matching order row after %d attempts.", attempts)
+    return None
