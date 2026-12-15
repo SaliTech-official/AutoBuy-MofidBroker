@@ -90,3 +90,17 @@ def test_row_env_passes_any_main_setting():
 def test_row_args_time_maps_to_cli():
     assert row_args(GOOD) == ["--time", "08:44:58"]
     assert row_args(dict(GOOD, TIME="")) == []
+
+
+# ── *_ENV: env-var name OR inline credential ──────────────────────
+def test_row_env_indirection_when_env_var_exists():
+    row = dict(GOOD, MOFID_USER_ENV="ACC1_USER", MOFID_PASS_ENV="ACC1_PASS")
+    env = row_env(row, {"ACC1_USER": "u1", "ACC1_PASS": "p1"})
+    assert env["MOFID_USER"] == "u1" and env["MOFID_PASS"] == "p1"
+
+
+def test_row_env_inline_value_when_env_var_missing():
+    # The value IS the credential (user's inline style) — use it literally.
+    row = dict(GOOD, MOFID_USER_ENV="user1", MOFID_PASS_ENV="pass1")
+    env = row_env(row, {})
+    assert env["MOFID_USER"] == "user1" and env["MOFID_PASS"] == "pass1"

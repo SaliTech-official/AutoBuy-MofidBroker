@@ -27,9 +27,11 @@ Config (JSON list):
   }
 ]
 
-- Prefer `MOFID_USER_ENV` / `MOFID_PASS_ENV` (names of environment variables
-  holding the credentials) over plaintext `MOFID_USER` / `MOFID_PASS` in the
-  file. NEVER commit the config file — it is git-ignored (run_many*.json).
+- Credentials: `MOFID_USER_ENV` / `MOFID_PASS_ENV` may hold either the NAME
+  of an environment variable that holds the credential (recommended, keeps
+  secrets out of the file — e.g. "ACC1_USER") or the credential itself
+  (inline). Plaintext `MOFID_USER` / `MOFID_PASS` keys work too. NEVER
+  commit the config file — it is git-ignored (run_many*.json).
 - Any main.py setting can be given per row (KEY: value is passed as an
   environment variable). `TIME` maps to `--time` (HH:MM:SS, Tehran time).
 - Auto per row: INSTANCE_ID=<id>, CHROME_USER_DATA_DIR=chrome-profiles/<id>,
@@ -103,9 +105,13 @@ def row_env(row: dict, base_env: dict) -> dict:
     env = dict(base_env)
 
     # Resolve *_ENV references (credentials kept out of the config file).
+    # The value is usually the NAME of an environment variable holding the
+    # credential (e.g. "ACC1_USER"); if no such variable is set, the value
+    # itself is used as the credential (inline style).
     for src, dst in (("MOFID_USER_ENV", "MOFID_USER"), ("MOFID_PASS_ENV", "MOFID_PASS")):
         if row.get(src):
-            env[dst] = base_env.get(str(row[src]), "")
+            name = str(row[src])
+            env[dst] = base_env.get(name, name)
 
     for key, value in row.items():
         if key in _PRIVATE_KEYS or key.endswith("_ENV"):
