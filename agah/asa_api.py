@@ -475,7 +475,10 @@ class AsaApiClient:
     def validate_buy(*, isin: str, price: int, quantity: int) -> None:
         """Local fail-fast checks — Agah's own buy rules (not generic ones)."""
         if not re.fullmatch(r"IRO[0-9A-Z]{8}[0-9]", str(isin or "")):
-            raise AsaApiError(f"nscId must look like an ISIN (e.g. IRO1KSHJ0001), got {isin!r}.")
+            raise AsaApiError(
+                f"nscId must look like an ISIN (e.g. IRO1KSHJ0001), got {isin!r}. "
+                "For a Persian name use the SYMBOL field, or find the ISIN in the "
+                "Agah watchlist / asa_api.py portfolio / tsetmc.com.")
         if price <= 0:
             raise AsaApiError(f"price must be > 0 (got {price}).")
         if quantity <= 0:

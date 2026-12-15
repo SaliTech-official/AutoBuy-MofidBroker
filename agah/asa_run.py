@@ -191,8 +191,9 @@ def main(argv: list[str] | None = None) -> int:
         price_arg = str(args.price).strip()
         if price_arg.lower() == "ceiling":
             isin_for_band = (args.isin or "").strip()
-            if not isin_for_band:
-                isin_for_band = client.resolve_nscid((args.symbol or "").strip())
+            if not isin_for_band.startswith("IRO"):
+                # not an ISIN — treat as symbol name (resolved via portfolio)
+                isin_for_band = client.resolve_nscid(isin_for_band or (args.symbol or "").strip())
             band = fetch_ceiling_band(client, isin_for_band)
             price = int(band["high"])
             print(f"ceiling band for {isin_for_band}: {band['low']}..{band['high']} "
