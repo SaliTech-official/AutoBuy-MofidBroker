@@ -163,3 +163,27 @@ def test_run_many_row_price_ceiling(tmp_path):
     assert rows[0]["PRICE"] == "ceiling"
     args = asa_run_many.row_args(rows[0])
     assert args[args.index("--price") + 1] == "ceiling"
+
+
+# ── Persian name in the ISIN field resolves as a symbol ───────────
+def test_prepare_order_accepts_symbol_name_in_isin_field():
+    class _Client:
+        def resolve_nscid(self, name):
+            assert name == "حکشتی"
+            return "IRO1KSHJ0001"
+
+    plan = asa_flow.prepare_order(symbol=None, isin="حکشتی", price=13720,
+                                  quantity=10000, client=_Client())
+    assert plan["isin"] == "IRO1KSHJ0001"
+
+
+def test_prepare_order_unknown_name_hint_points_to_isin_sources():
+    class _Client:
+        def resolve_nscid(self, name):
+            raise asa_api.AsaApiError("not in portfolio")
+
+    with pytest.raises(asa_flow.AsaFlowError) as e:
+        asa_flow.prepare_order(symbol=None, isin="حکشتی", price=13720,
+                               quantity=10000, client=_Client())
+    msg = str(e.value)
+    assert "tsetmc" in msg and "SYMBOL" in msg

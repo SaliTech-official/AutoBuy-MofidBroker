@@ -18,6 +18,7 @@ only executes and verifies one order as fast as possible.
 from __future__ import annotations
 
 import logging
+import re
 import time
 
 import asa_api
@@ -45,6 +46,17 @@ def prepare_order(*, symbol: str | None, isin: str | None, price: int, quantity:
         if client is None:
             raise AsaFlowError(f"برای حل نماد {symbol!r} به کلاینت (session) نیاز است.")
         resolved = client.resolve_nscid(symbol.strip())
+    elif not re.fullmatch(r"IRO[0-9A-Z]{8}[0-9]", resolved):
+        # A Persian symbol name in the ISIN field — resolve it if we can.
+        if client is None:
+            raise AsaFlowError(f"{resolved!r} شکل ISIN نیست؛ برای حل نام نماد به کلاینت (session) نیاز است.")
+        try:
+            resolved = client.resolve_nscid(resolved)
+        except asa_api.AsaApiError as e:
+            raise AsaFlowError(
+                f"{isin!r} ISIN نیست و به‌عنوان نماد هم در پرتفوی این حساب پیدا نشد. "
+                "ISIN (مثل IRO1KSHJ0001) را از دیده‌بان آگاه، دستور asa_api.py portfolio "
+                "یا سایت tsetmc.com بگیرید و در فیلد ISIN بگذارید؛ یا نام نماد را در فیلد SYMBOL بگذارید.") from e
     try:
         asa_api.AsaApiClient.validate_buy(isin=resolved, price=int(price), quantity=int(quantity))
     except asa_api.AsaApiError as e:
