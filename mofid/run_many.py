@@ -97,6 +97,9 @@ def load_rows(path: str | os.PathLike) -> list[dict]:
                 f"{where} ({rid}): credentials missing — set MOFID_USER/MOFID_PASS "
                 f"or MOFID_USER_ENV/MOFID_PASS_ENV."
             )
+        # config.json calls it BUY_TIME; rows call it TIME. Accept both.
+        if str(row.get("BUY_TIME") or "").strip() and not str(row.get("TIME") or "").strip():
+            row["TIME"] = str(row["BUY_TIME"]).strip()
     return data
 
 

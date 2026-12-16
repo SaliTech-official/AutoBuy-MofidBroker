@@ -104,3 +104,18 @@ def test_row_env_inline_value_when_env_var_missing():
     row = dict(GOOD, MOFID_USER_ENV="user1", MOFID_PASS_ENV="pass1")
     env = row_env(row, {})
     assert env["MOFID_USER"] == "user1" and env["MOFID_PASS"] == "pass1"
+
+
+# ── BUY_TIME (config.json's name) is an alias for TIME ──────────
+def test_buy_time_alias_maps_to_time(tmp_path):
+    row = {k: v for k, v in GOOD.items() if k != "TIME"}
+    row["BUY_TIME"] = "09:30:00"
+    loaded = load_rows(_write(tmp_path, [row]))
+    assert loaded[0]["TIME"] == "09:30:00"
+    assert row_args(loaded[0]) == ["--time", "09:30:00"]
+
+
+def test_time_wins_over_buy_time_when_both_set(tmp_path):
+    row = dict(GOOD, BUY_TIME="09:30:00")  # GOOD already has TIME=08:44:58
+    loaded = load_rows(_write(tmp_path, [row]))
+    assert row_args(loaded[0]) == ["--time", "08:44:58"]

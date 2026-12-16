@@ -187,3 +187,14 @@ def test_prepare_order_unknown_name_hint_points_to_isin_sources():
                                quantity=10000, client=_Client())
     msg = str(e.value)
     assert "tsetmc" in msg and "SYMBOL" in msg
+
+
+def test_run_many_row_buy_time_alias(tmp_path):
+    path = tmp_path / "rows.json"
+    path.write_text(json.dumps([{"id": "a", "ISIN": "IRO1NOVN0001",
+                                 "PRICE": 12000, "QUANTITY": 500,
+                                 "BUY_TIME": "09:30:00"}]),
+                    encoding="utf-8")
+    rows = asa_run_many.load_rows(path)
+    args = asa_run_many.row_args(rows[0])
+    assert args[args.index("--time") + 1] == "09:30:00"

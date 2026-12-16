@@ -79,6 +79,9 @@ def load_rows(path: str | os.PathLike) -> list[dict]:
                     f"{where} ({rid}): {key} must be a positive integer "
                     '(or PRICE: "ceiling").') from None
         row = dict(row)
+        # config.json calls it BUY_TIME; rows call it TIME. Accept both.
+        if str(row.get("BUY_TIME") or "").strip() and not str(row.get("TIME") or "").strip():
+            row["TIME"] = str(row["BUY_TIME"]).strip()
         if str(row.get("PRICE")).strip().lower() == "ceiling":
             row["PRICE"] = "ceiling"
         else:
