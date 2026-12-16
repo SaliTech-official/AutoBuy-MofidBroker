@@ -116,6 +116,8 @@ python agah/asa_run_many.py --config asa_run_many.json --dry-run
 python agah/asa_run_many.py --config asa_run_many.json
 ```
 
+فیلد ساعت هر ردیف `TIME` است (اگر `BUY_TIME` بنویسی هم قبول می‌شود — همان است).
+
 هر ردیف یک **پروسهٔ جدا** می‌شود (درست مثل `run_many` مفید) و سرِ ساعتِ خودش
 ارسال می‌کند. گزارش هر ردیف: `artifacts/asa-run-<id>.json`.
 
