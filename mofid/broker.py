@@ -4,6 +4,7 @@ Playwright port — all waiting is done through Locator auto-waiting.
 """
 
 import logging
+import re
 import time
 from datetime import datetime, time as dt_time, timedelta
 
@@ -95,7 +96,14 @@ def get_broker_time(page: Page) -> dt_time:
     raise ValueError(f"Unexpected broker time format: {text!r}")
 
 
-def wait_until_broker_time(page: Page, target: dt_time, now_fn=None, should_stop=None) -> dt_time | None:
+def wait_until_broker_time(
+    page: Page,
+    target: dt_time,
+    now_fn=None,
+    should_stop=None,
+    on_near_target=None,
+    near_lead_s: float = 5.0,
+) -> dt_time | None:
     """
     Wait until the broker clock shows >= target time (and <= 15:30:00).
 
@@ -119,6 +127,7 @@ def wait_until_broker_time(page: Page, target: dt_time, now_fn=None, should_stop
         return bool(should_stop and should_stop())
 
     deadline = datetime.now() + timedelta(seconds=CLOCK_DEADLINE_SECONDS)
+    near_fired = False
     logger.info(
         "Waiting for broker clock >= %s (deadline: %s)",
         target.strftime("%H:%M:%S"),
@@ -160,6 +169,20 @@ def wait_until_broker_time(page: Page, target: dt_time, now_fn=None, should_stop
             logger.info("Target time reached: %s", now.strftime("%H:%M:%S"))
             return now
 
+        if on_near_target is not None and not near_fired:
+            remaining_s = (target.hour * 3600 + target.minute * 60 + target.second) - (
+                now.hour * 3600 + now.minute * 60 + now.second
+            )
+            if remaining_s <= near_lead_s:
+                near_fired = True
+                logger.info(
+                    "Near target (%.1fs left) — running the pre-burst hook.", remaining_s
+                )
+                try:
+                    on_near_target()
+                except Exception as e:  # never let the hook break the wait
+                    logger.warning("Pre-burst hook failed (%s) — continuing.", e)
+
         time.sleep(CLOCK_POLL_INTERVAL)
 
 
@@ -183,7 +206,34 @@ _DOM_SCAN_JS = """
 """
 
 
-def is_order_accepted(broker_message: str) -> bool:
+# "سفارش خرید <نماد> …" / "سفارش فروش <نماد> …" — the account-wide feed
+# names the symbol of the order it reports.
+_ORDER_SYMBOL_RE = re.compile(r"سفارش\s+(?:خرید|فروش)\s+([^\s]+)")
+
+
+def is_foreign_success(broker_message: str, symbol: str) -> bool:
+    """
+    True for a success-shaped toast that names a DIFFERENT symbol.
+
+    With several instances on one account the notification feed reports
+    every order of the account: one instance's toast can be ANOTHER
+    instance's registration ("سفارش خرید زفجر … ثبت شد"). Such a toast says
+    nothing about OUR click — treating it as our success both stops our
+    burst early and hides a genuinely missing order (observed live
+    2026-12-15).
+    """
+    if not symbol:
+        return False
+    msg = broker_message.lower()
+    if any(kw in msg for kw in locators.FAILURE_KEYWORDS):
+        return False
+    if not any(kw in msg for kw in locators.SUCCESS_KEYWORDS):
+        return False
+    m = _ORDER_SYMBOL_RE.search(broker_message)
+    return bool(m and m.group(1).strip() != symbol.strip())
+
+
+def is_order_accepted(broker_message: str, symbol: str = "") -> bool:
     """
     Determine if the broker message indicates success.
 
@@ -192,11 +242,20 @@ def is_order_accepted(broker_message: str) -> bool:
     success-first check reported rejected orders as accepted and the bot
     stopped retrying — the legacy implementation had exactly this bug.
     The bot only claims success on a clean success signal.
+
+    `symbol` (optional) rejects a success toast that names another symbol's
+    order (account-wide feed crosstalk — see is_foreign_success).
     """
     msg = broker_message.lower()
     if NO_NOTIFICATION in msg:
         return False
     if any(kw in msg for kw in locators.FAILURE_KEYWORDS):
+        return False
+    if is_foreign_success(broker_message, symbol):
+        logger.info(
+            "Foreign notification (about %r, ours is %r) — not our success: %r",
+            _ORDER_SYMBOL_RE.search(broker_message).group(1), symbol, broker_message,
+        )
         return False
     if any(kw in msg for kw in locators.SUCCESS_KEYWORDS):
         return True

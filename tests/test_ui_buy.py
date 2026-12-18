@@ -32,7 +32,7 @@ def _stub_clicks(monkeypatch, outcomes):
     it = iter(outcomes)
     clicks = []
 
-    def fake_click(page):
+    def fake_click(page, symbol=""):
         clicks.append(page)
         return next(it)
 
@@ -54,6 +54,47 @@ def test_ambiguous_click_with_order_in_list_never_reclicks(monkeypatch):
     assert order.execute_buy(page=object(), symbol="فولاد") is True
     assert len(clicks) == 1, "a second click after an accepted order = duplicate"
     assert checked == ["فولاد"]
+
+
+def test_button_gone_after_send_checks_orders_before_retry(monkeypatch):
+    """Live 2026-12-15: the order went out on click 1 ('سفارش ارسال شد'),
+    the button vanished, and the bot blindly retried 13 more times."""
+    clicks = _stub_clicks(monkeypatch, [(False, "Buy button not found")])
+    checked = []
+    monkeypatch.setattr(
+        order, "order_row_present",
+        lambda page, symbol="", timeout_s=0: checked.append(symbol) or True,
+    )
+    assert order.execute_buy(page=object(), symbol="زفجر") is True
+    assert len(clicks) == 1, "blind re-clicks after the order went out = duplicates"
+    assert checked == ["زفجر"]
+
+
+def test_button_gone_without_order_retries(monkeypatch):
+    """No order in the list → the click truly failed; retrying is correct."""
+    clicks = _stub_clicks(
+        monkeypatch, [(False, "Buy button not found")] * 2 + [(True, "ثبت شد")]
+    )
+    monkeypatch.setattr(order, "order_row_present", lambda page, symbol="", timeout_s=0: False)
+    monkeypatch.setattr(order, "verify_order_in_list", lambda page: True)
+    assert order.execute_buy(page=object(), symbol="حکشتی") is True
+    assert len(clicks) == 3
+
+
+def test_buy_click_robust_foreign_toast_becomes_ambiguity(monkeypatch):
+    """A toast about ANOTHER symbol's order = our click's outcome unknown."""
+    class _Btn:
+        def click(self, timeout=0):
+            pass
+
+    monkeypatch.setattr(order, "find_buy_button", lambda page, timeout=2: _Btn())
+    monkeypatch.setattr(
+        order, "capture_broker_notification",
+        lambda page, timeout=2: "سفارش خرید زفجر در هسته معاملات ثبت شد (1)",
+    )
+    ok, msg = order.buy_click_robust(object(), symbol="حکشتی")
+    assert ok is False
+    assert msg == order.NO_NOTIFICATION
 
 
 def test_ambiguous_click_without_order_retries(monkeypatch):

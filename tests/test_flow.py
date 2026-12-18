@@ -93,6 +93,21 @@ def test_notification_classification(message, expected):
     assert broker.is_order_accepted(message) is expected
 
 
+def test_foreign_symbol_success_is_not_our_success():
+    """Live 2026-12-15: instance-1 (حکشتی) accepted instance-2's زفجر
+    registration toast as its own success — account-wide feed crosstalk."""
+    toast = "سفارش خرید زفجر در هسته معاملات ثبت شد (1)"
+    assert broker.is_order_accepted(toast, "حکشتی") is False
+    assert broker.is_order_accepted(toast, "زفجر") is True
+    assert broker.is_order_accepted("سفارش با موفقیت ثبت شد", "حکشتی") is True
+
+
+def test_send_ack_counts_as_success():
+    """'سفارش ارسال شد' is a success ack (live 2026-12-15) — without it the
+    bot blind-retried 13 times after the order had already gone out."""
+    assert broker.is_order_accepted("سفارش ارسال شد") is True
+
+
 # ────────────────────────────────────────────────────────
 # order._read_number
 # ────────────────────────────────────────────────────────

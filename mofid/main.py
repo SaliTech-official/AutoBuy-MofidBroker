@@ -316,20 +316,27 @@ def _try_resume_api(page: Page, symbol: str, logger):
     # Cheap direct checks FIRST, so a dead token surfaces as an auth error we
     # can act on — inside prepare_via_api the same 401 arrives wrapped in an
     # ApiFlowError ("API prep failed: … 401 …").
-    try:
-        client.server_timestamp()
-        client.list_orders()  # verification must work too, or the buy runs blind
-    except ApiAuthError as e:
-        logger.warning("Cached token rejected (401): %s", e)
-        token_store.clear_token(TOKEN_CACHE_PATH)
-        return None
-    except EasyApiError as e:
-        logger.warning("Cached token unusable (%s) — logging in instead.", e)
-        return None
-    except Exception as e:  # never let the fast path break the normal path
-        require_live_browser(e)
-        logger.warning("Cached-token check crashed (%s) — logging in instead.", e)
-        return None
+    for check_attempt in range(1, 4):
+        try:
+            client.server_timestamp()
+            client.list_orders()  # verification must work too, or the buy runs blind
+            break
+        except ApiAuthError as e:
+            logger.warning("Cached token rejected (401): %s", e)
+            token_store.clear_token(TOKEN_CACHE_PATH)
+            return None
+        except EasyApiError as e:
+            # A transport hiccup is NOT a dead token — retry instead of
+            # burning 30-60 s on a full re-login (observed live 2026-12-15).
+            if check_attempt >= 3:
+                logger.warning("Cached token unusable (%s) — logging in instead.", e)
+                return None
+            logger.warning("Cached-token check hiccup (%d/3): %s — retrying.", check_attempt, e)
+            page.wait_for_timeout(1000)
+        except Exception as e:  # never let the fast path break the normal path
+            require_live_browser(e)
+            logger.warning("Cached-token check crashed (%s) — logging in instead.", e)
+            return None
 
     try:
         prepared = api_flow.prepare_via_api(
@@ -481,8 +488,15 @@ def main(argv=None):
         # console event also kills the Playwright driver, flooded the terminal
         # with "Target page, context or browser has been closed").
         logger.info("Waiting for broker clock to reach %s ...", target_time.strftime("%H:%M:%S"))
+        on_near = None
+        if prepared_api is not None and verify:
+            def _prewarm_baseline():
+                api_flow.prewarm_baseline(prepared_api["client"], prepared_api)
+
+            on_near = _prewarm_baseline
         wait_until_broker_time(
-            page, target_time, now_fn=now_fn, should_stop=lambda: _shutdown_requested
+            page, target_time, now_fn=now_fn, should_stop=lambda: _shutdown_requested,
+            on_near_target=on_near,
         )
 
         # Check for shutdown request before executing buy
