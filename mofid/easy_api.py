@@ -360,11 +360,31 @@ class EasyApiClient:
 
     # ── symbols ────────────────────────────────────────────
     def all_symbols(self, force: bool = False) -> list[dict]:
-        """Full symbol table (name → isin map + commissions). Cached."""
+        """Full symbol table (name → isin map + commissions). Cached.
+
+        The endpoint returns the WHOLE market and can exceed the read
+        timeout on slow links (observed live 2026-12-15: 10s timeouts every
+        prep → the run fell back to the slow UI path). A transport hiccup
+        here is worth retrying — this call is preparation, not the order.
+        """
         with self._cache_lock:
             if self._symbols_cache is not None and not force:
                 return self._symbols_cache
-            data = self._request("POST", "/symbols/api/symbols/all", json_body={"hash": "null"})
+            data = None
+            last: Exception | None = None
+            for attempt in range(1, 4):
+                try:
+                    data = self._request("POST", "/symbols/api/symbols/all", json_body={"hash": "null"})
+                    break
+                except ApiAuthError:
+                    raise
+                except EasyApiError as e:
+                    last = e
+                    logger.warning("symbols/all attempt %d/3 failed (%s).", attempt, e)
+                    if attempt < 3:
+                        self._sleep(1.0)
+            if data is None:
+                raise last  # type: ignore[misc]
             symbols = data.get("symbols") if isinstance(data, dict) else None
             if not symbols:
                 raise EasyApiError("symbols/all response has no 'symbols' list.")
@@ -585,9 +605,13 @@ def extract_auth_token(page, timeout: float = 15.0) -> str:
         raise EasyApiError(f"Can't attach token listener: {e}") from e
 
     try:
-        if not found.get("token"):
-            # Loaded app fires plenty of traffic; give it a moment.
-            _wait_for(page, timeout)
+        # Poll instead of one long sleep: the token usually arrives within
+        # a few hundred ms of the app firing its first API call, and the old
+        # full-timeout wait cost ~10 s of startup every run (observed live
+        # 2026-12-15).
+        deadline = time.monotonic() + timeout
+        while not found.get("token") and time.monotonic() < deadline:
+            page.wait_for_timeout(100)
         token = found.get("token")
         if not token:
             raise EasyApiError("No Authorization Bearer header seen on page requests.")
@@ -597,10 +621,3 @@ def extract_auth_token(page, timeout: float = 15.0) -> str:
             page.remove_listener("request", _on_request)
         except Exception:
             pass
-
-
-def _wait_for(page, seconds: float):
-    try:
-        page.wait_for_timeout(int(seconds * 1000))
-    except Exception:
-        pass

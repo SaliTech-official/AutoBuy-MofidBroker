@@ -354,6 +354,115 @@ def test_execute_buy_api_retries_on_transport_errors(monkeypatch):
     assert attempts["n"] == 3
 
 
+# ── symbols/all must survive a slow link (prep retries) ──────────
+def test_all_symbols_retries_on_transport_errors():
+    attempts = {"n": 0}
+
+    class FlakySymbols:
+        def request(self, *, method, url, headers, json_body):
+            if "/symbols/api/symbols/all" in url:
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise EasyApiError("Timeout 10000ms exceeded")
+            return 200, json.dumps(CAPTURED_SYMBOLS_ALL)
+
+    client = EasyApiClient("tok", FlakySymbols(), min_submit_interval=0, sleep_fn=lambda s: None)
+    symbols = client.all_symbols()
+    assert attempts["n"] == 3
+    assert symbols == CAPTURED_SYMBOLS_ALL["symbols"]
+
+
+def test_all_symbols_auth_error_is_not_retried():
+    attempts = {"n": 0}
+
+    class DeadToken:
+        def request(self, *, method, url, headers, json_body):
+            attempts["n"] += 1
+            return 401, ""
+
+    client = EasyApiClient("tok", DeadToken(), min_submit_interval=0, sleep_fn=lambda s: None)
+    with pytest.raises(EasyApiError):
+        client.all_symbols()
+    assert attempts["n"] == 1
+
+
+# ── baseline pre-fetch: the burst must not pay for it at T+0 ────
+def test_execute_buy_api_reuses_prefetched_baseline(monkeypatch):
+    burst_row = {"order": {"symbolIsin": ISIN, "quantity": 1, "price": 4540}}
+    routes = {
+        ("POST", "/symbols/api/symbols/all"): (200, json.dumps(CAPTURED_SYMBOLS_ALL)),
+        ("POST", "/core/api/v2/order"): (200, json.dumps({})),
+        ("GET", "/core/api/order"): (200, lambda: json.dumps({"orders": [burst_row]})),
+    }
+    calls = []
+    client = EasyApiClient("tok", MockTransport(routes, calls), min_submit_interval=0)
+    monkeypatch.setattr(api_flow.time, "sleep", lambda s: None)
+    prepared = _prepared()
+    prepared["_baseline"] = []
+    prepared["_baseline_ts"] = time_mod.time()
+    assert execute_buy_api(client, prepared, timeout_fn=FakeClock()) is True
+    list_reads = [c for c in calls if c["url"].endswith("/core/api/order")]
+    assert len(list_reads) == 1, "fresh pre-fetched baseline must skip the T+0 read"
+
+
+def test_execute_buy_api_refreshes_stale_baseline(monkeypatch):
+    burst_row = {"order": {"symbolIsin": ISIN, "quantity": 1, "price": 4540}}
+    responses = iter([
+        json.dumps({"orders": []}),            # the refresh at burst start
+        json.dumps({"orders": [burst_row]}),   # the verification read
+    ])
+    routes = {
+        ("POST", "/symbols/api/symbols/all"): (200, json.dumps(CAPTURED_SYMBOLS_ALL)),
+        ("POST", "/core/api/v2/order"): (200, json.dumps({})),
+        ("GET", "/core/api/order"): (200, lambda: next(responses)),
+    }
+    calls = []
+    client = EasyApiClient("tok", MockTransport(routes, calls), min_submit_interval=0)
+    monkeypatch.setattr(api_flow.time, "sleep", lambda s: None)
+    prepared = _prepared()
+    prepared["_baseline"] = []
+    prepared["_baseline_ts"] = time_mod.time() - 60  # older than BASELINE_MAX_AGE_S
+    assert execute_buy_api(client, prepared, timeout_fn=FakeClock()) is True
+    list_reads = [c for c in calls if c["url"].endswith("/core/api/order")]
+    assert len(list_reads) == 2, "a stale baseline must be refreshed at burst start"
+
+
+def test_prewarm_baseline_stashes_once():
+    calls = []
+    routes = {("GET", "/core/api/order"): (200, json.dumps({"orders": []}))}
+    client = EasyApiClient("tok", MockTransport(routes, calls), min_submit_interval=0)
+    prepared: dict = {}
+    api_flow.prewarm_baseline(client, prepared)
+    assert prepared["_baseline"] == [] and "_baseline_ts" in prepared
+    api_flow.prewarm_baseline(client, prepared)  # second call is a no-op
+    assert len(calls) == 1
+
+
+# ── token harvest must not sleep its full timeout ────────────────
+def test_extract_auth_token_returns_as_soon_as_the_token_arrives():
+    class FakePage:
+        def __init__(self):
+            self.listeners = {}
+            self.waited = 0.0
+
+        def on(self, event, fn):
+            self.listeners[event] = fn
+
+        def remove_listener(self, event, fn):
+            self.listeners.pop(event, None)
+
+        def wait_for_timeout(self, ms):
+            self.waited += ms / 1000.0
+            if self.waited >= 0.3:  # the token "arrives" after ~300 ms
+                req = type("R", (), {"headers": {"authorization": "Bearer " + "x" * 100}})()
+                self.listeners["request"](req)
+
+    page = FakePage()
+    token = easy_api.extract_auth_token(page, timeout=10.0)
+    assert token == "x" * 100
+    assert page.waited < 2.0, "must return as soon as the token is seen, not after the timeout"
+
+
 def test_execute_buy_api_rejection_stops_immediately(monkeypatch):
     calls = []
 

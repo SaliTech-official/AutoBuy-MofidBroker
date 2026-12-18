@@ -24,6 +24,7 @@ from config import (
 from broker import (
     NO_NOTIFICATION,
     capture_broker_notification,
+    is_foreign_success,
     is_order_accepted,
     dismiss_announcement,
 )
@@ -274,7 +275,14 @@ def prepare_order(
     final_qty = _read_number(qty_input.input_value(timeout=2000))
     final_price = _read_number(price_input.input_value(timeout=2000))
     if final_qty != quantity:
-        raise RuntimeError(f"Quantity field shows {final_qty}, expected {quantity}.")
+        # The Angular ticket's async server defaults can clobber the field
+        # after the fill (observed live 2026-12-15: qty rewritten to the
+        # balance-based max) — refill instead of dying.
+        logger.warning(
+            "Quantity field was clobbered to %s (expected %s) — refilling.",
+            final_qty, quantity,
+        )
+        final_qty = _fill_verified(page, qty_input, quantity)
     if final_price <= 0:
         raise RuntimeError("Price field is empty after preparation.")
 
@@ -318,11 +326,15 @@ def _fill_verified(page: Page, field, value: int, attempts: int = 3) -> int:
 
 
 # ── Buy click ───────────────────────────────────────────
-def buy_click_robust(page: Page) -> tuple[bool, str]:
+def buy_click_robust(page: Page, symbol: str = "") -> tuple[bool, str]:
     """
     Click the buy button and capture the broker's response.
     Returns (success, message). Never raises on transient DOM changes —
     Playwright's Locator re-resolves the node on each action.
+
+    A success-shaped toast naming ANOTHER symbol (account-wide feed) is
+    reported as NO_NOTIFICATION: our click's outcome is unknown and the
+    caller must consult the orders list before any re-click.
     """
     button = find_buy_button(page)
     if button is None:
@@ -343,7 +355,16 @@ def buy_click_robust(page: Page) -> tuple[bool, str]:
     # Longer budget than NOTIFY_TIMEOUT — the toast can be slow
     broker_message = capture_broker_notification(page, timeout=2)
     logger.info("Broker response: %r", broker_message)
-    success = is_order_accepted(broker_message)
+    success = is_order_accepted(broker_message, symbol)
+
+    if not success and broker_message != NO_NOTIFICATION:
+        if is_foreign_success(broker_message, symbol):
+            logger.warning(
+                "Toast belongs to another symbol's order (%r) — our click's "
+                "outcome is unknown; treating it like a missed notification.",
+                broker_message,
+            )
+            return False, NO_NOTIFICATION
 
     if broker_message == NO_NOTIFICATION and not success:
         logger.warning("No notification captured — outcome ambiguous; will consult the order list.")
@@ -424,6 +445,7 @@ def execute_buy(page: Page, symbol: str = "", should_stop=None) -> bool:
         BUY_MAX_ATTEMPTS,
         BUY_RETRY_INTERVAL,
     )
+    t_clicks = time.monotonic()
 
     for attempt in range(1, BUY_MAX_ATTEMPTS + 1):
         if should_stop and should_stop():
@@ -433,8 +455,11 @@ def execute_buy(page: Page, symbol: str = "", should_stop=None) -> bool:
             )
             return False
 
-        success, msg = buy_click_robust(page)
-        logger.info("Attempt %d/%d: %s", attempt, BUY_MAX_ATTEMPTS, msg)
+        success, msg = buy_click_robust(page, symbol=symbol)
+        logger.info(
+            "Attempt %d/%d: %s [+%.0f ms]",
+            attempt, BUY_MAX_ATTEMPTS, msg, (time.monotonic() - t_clicks) * 1000,
+        )
 
         if success:
             logger.info("✅ Order accepted by broker (attempt %d).", attempt)
@@ -444,18 +469,22 @@ def execute_buy(page: Page, symbol: str = "", should_stop=None) -> bool:
                 logger.warning("⚠️ Order accepted but NOT verified in list — check manually.")
             return True
 
-        if msg == NO_NOTIFICATION:
+        if msg == NO_NOTIFICATION or "Buy button" in msg:
             # Ambiguous: the click may have been accepted with the toast
-            # missed. Resolve it against the orders list BEFORE any re-click —
-            # blind retry here is how duplicate orders happen.
+            # missed (NO_NOTIFICATION / foreign toast), or the button vanished
+            # because the order already went out ("Buy button not found" after
+            # a previous click). Resolve it against the orders list BEFORE any
+            # re-click — blind retry here is how duplicate orders happen
+            # (observed live 2026-12-15: 13 blind retries after the order had
+            # already been sent).
             logger.warning(
-                "No notification captured (attempt %d) — checking the orders "
+                "Ambiguous outcome (attempt %d: %s) — checking the orders "
                 "list before re-clicking.",
-                attempt,
+                attempt, msg,
             )
             if order_row_present(page, symbol):
                 logger.info(
-                    "✅ Order found in the list after the silent click — "
+                    "✅ Order found in the list after the ambiguous outcome — "
                     "treating it as accepted."
                 )
                 return True

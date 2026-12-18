@@ -83,7 +83,7 @@ NOTIFICATION_SELECTORS = [
 ]
 
 # Keywords the DOM keyword-scan looks for (Persian + English)
-SUCCESS_KEYWORDS = ["موفق", "ثبت شد", "پذیرفته", "accept", "success", "submitted"]
+SUCCESS_KEYWORDS = ["موفق", "ثبت شد", "پذیرفته", "accept", "success", "submitted", "ارسال شد"]
 FAILURE_KEYWORDS = ["خطا", "reject", "ناموفق", "عدم پذیرش", "failed"]
 
 # ── Orders tab / list ───────────────────────────────────

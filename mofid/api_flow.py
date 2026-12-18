@@ -85,9 +85,14 @@ class ApiClock:
 
     def sync(self) -> "ApiClock":
         local_ms = self._now_fn() * 1000.0
+        t0 = self._now_fn()
         self._offset_ms = float(self.client.server_timestamp()) - local_ms
+        rtt_ms = (self._now_fn() - t0) * 1000.0
         self._synced_at = self._now_fn()
-        logger.info("API clock synced (offset %+.0f ms).", self._offset_ms)
+        logger.info(
+            "API clock synced (offset %+.0f ms, network RTT %.0f ms).",
+            self._offset_ms, rtt_ms,
+        )
         return self
 
     def now(self) -> datetime:
@@ -411,6 +416,34 @@ def seconds_until_window_open(now_fn=None) -> float | None:
     return (target - now).total_seconds()
 
 
+# A pre-fetched baseline older than this is refreshed at burst start.
+BASELINE_MAX_AGE_S = 10.0
+
+
+def prewarm_baseline(client: EasyApiClient, prepared: dict) -> None:
+    """Read the order-list baseline moments BEFORE the timed window.
+
+    execute_buy_api needs "the order list just before our submit" so
+    verification can tell our order from leftovers. Fetching it at T+0
+    cost 1-3 s of queue position (observed live 2026-12-15); the clock
+    wait calls this hook when ~5 s remain, so the burst starts instantly.
+    """
+    if not VERIFY_ORDER or prepared.get("_baseline") is not None:
+        return
+    try:
+        t0 = time.monotonic()
+        baseline = client.list_orders()
+        prepared["_baseline"] = baseline
+        prepared["_baseline_ts"] = time.time()
+        logger.info(
+            "Baseline pre-fetched: %d order(s) in %.0f ms.",
+            len(baseline), (time.monotonic() - t0) * 1000,
+        )
+    except Exception as e:
+        require_live_browser(e)
+        logger.warning("Baseline pre-fetch failed (%s) — will fetch at submit time.", e)
+
+
 def execute_buy_api(
     client: EasyApiClient,
     prepared: dict,
@@ -466,19 +499,34 @@ def execute_buy_api(
         max_attempts, max_refusals, interval * 1000,
         max_attempts * interval,
     )
+    t_burst = time.monotonic()
 
     baseline = None
     if VERIFY_ORDER:
-        try:
-            baseline = client.list_orders()
-            # Stash for main()'s post-crash duplicate guard (order_already_
-            # present): without the baseline a pre-burst row could pass for
-            # this run's order.
-            prepared["_baseline"] = baseline
-            logger.info("Baseline order count: %d", len(baseline))
-        except Exception as e:
-            require_live_browser(e)
-            logger.warning("Could not read baseline orders (%s) — verification weaker.", e)
+        pre = prepared.get("_baseline")
+        if pre is not None:
+            age = time.time() - float(prepared.get("_baseline_ts") or 0.0)
+            if age <= BASELINE_MAX_AGE_S:
+                baseline = pre
+                logger.info("Baseline order count: %d (pre-fetched %.1fs ago).", len(baseline), age)
+        if baseline is None:
+            try:
+                baseline = client.list_orders()
+                # Stash for main()'s post-crash duplicate guard (order_already_
+                # present): without the baseline a pre-burst row could pass for
+                # this run's order.
+                prepared["_baseline"] = baseline
+                prepared["_baseline_ts"] = time.time()
+                logger.info("Baseline order count: %d", len(baseline))
+            except Exception as e:
+                require_live_browser(e)
+                if pre is not None:
+                    baseline = pre
+                    logger.warning(
+                        "Baseline refresh failed (%s) — using the pre-fetched one.", e
+                    )
+                else:
+                    logger.warning("Could not read baseline orders (%s) — verification weaker.", e)
 
     attempts = 0       # submits that could have become an order
     refusals = 0       # "not open yet" answers: nothing reached the book
@@ -494,9 +542,15 @@ def execute_buy_api(
             return False
         iterations += 1
         try:
+            t_send = time.monotonic()
             resp = client.submit_buy(
                 isin=isin, symbol_name=symbol_name, quantity=quantity,
                 price=price, commission=commission, min_interval=interval,
+            )
+            logger.info(
+                "Submit RTT %.0f ms (burst start → sent: %.0f ms).",
+                (time.monotonic() - t_send) * 1000,
+                (t_send - t_burst) * 1000,
             )
         except Exception as e:
             # A dead browser (Ctrl+C kills the driver) is not a transport
