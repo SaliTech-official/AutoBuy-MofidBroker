@@ -464,6 +464,11 @@ def main(argv=None):
                 summary = prepared_api
             else:
                 summary = prepare_order(page, symbol=symbol)
+            if prepared_api is not None and prepared_api.get("clock") is not None:
+                # Fresh-login runs wait on the API clock too — the on-page
+                # clock element is fragile (missing / format changes hung
+                # or killed whole runs on 2026-12-30).
+                now_fn = prepared_api["clock"]
             logger.info(
                 "Auto-prepared %s × %s @ %s (%s)",
                 summary["quantity"],
