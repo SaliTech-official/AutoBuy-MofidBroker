@@ -1,0 +1,20 @@
+[
+  {
+    "id": "salar-1",
+    "MOFID_USER_ENV": "ACC1_USER",
+    "MOFID_PASS_ENV": "ACC1_PASS",
+    "SYMBOL": "حکشتی",
+    "QUANTITY": 500,
+    "PRICE_MODE": "ceiling",
+    "TIME": "08:44:58"
+  },
+  {
+    "id": "salar-2",
+    "MOFID_USER_ENV": "ACC2_USER",
+    "MOFID_PASS_ENV": "ACC2_PASS",
+    "SYMBOL": "زفجر",
+    "QUANTITY": 80,
+    "PRICE_MODE": "ceiling",
+    "TIME": "08:44:58"
+  }
+]
